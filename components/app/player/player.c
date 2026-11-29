@@ -1821,7 +1821,12 @@ static void decode_loop(void)
                 if (s_index >= 0) {
                     ESP_LOGI(TAG, "repeat one: replaying by index %d '%s'",
                              s_index, s_name);
-                    hw_audio_pipeline_flush();
+                    /* No explicit flush: player_play_index_ex() triggers the
+                     * soft flush in the reload block below. Doing it here too
+                     * ran i2s_seam_rearm() twice (disable+enable back to back)
+                     * and wedged the out-link -> all later tracks silent with
+                     * only hiss. The 120 ms gap lets the DMA tail finish; the
+                     * rearm's own ~280 ms silence keeps the seam clean. */
                     vTaskDelay(pdMS_TO_TICKS(REPEAT_ONE_GAP_MS));
                     player_play_index_ex(s_index, true);   /* 单曲循环:auto_clear 保证 DMA 不停止,软切换无缝 */
                     continue;   /* 重载块按 s_new_index 重开当前曲目 */
