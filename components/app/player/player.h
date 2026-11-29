@@ -262,12 +262,13 @@ void player_set_autopause_on_route_change(bool on);
 /* --- Repeat mode -------------------------------------------------------
  * How the player behaves when a track reaches its natural end. Default is
  * list loop (advance to the next entry, wrapping at the end); single-track
- * loop replays the current track; random plays a random entry (never the
- * one that just ended, unless the list has a single track). In random mode
- * a manual next also picks randomly; prev stays sequential so the user can
- * always step back. Changed at runtime by the UI (Select key on the player
- * page, 循环 control on the floating playback panel). Not persisted to NVS:
- * each boot starts in list-loop mode. */
+ * loop replays the current track; random consumes a Fisher-Yates shuffle bag
+ * (every track once per cycle, no repeat at the cycle boundary, never the
+ * track just played unless the list has a single entry). In random mode a
+ * manual next also takes the next bag entry; prev stays sequential so the
+ * user can always step back. Changed at runtime by the UI (Select key on the
+ * player page, 循环 control on the floating playback panel) and persisted to
+ * NVS by the settings page. */
 typedef enum {
     PLAYER_REPEAT_ALL = 0,   /* list loop: next track at end (default) */
     PLAYER_REPEAT_ONE,       /* single-track loop: replay the current track */

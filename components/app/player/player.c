@@ -23,6 +23,7 @@
 #include "rtc_wdt.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
 #if defined(CONFIG_ESP_TASK_WDT_EN)
 #include "esp_task_wdt.h"
 #endif
@@ -321,6 +322,23 @@ static volatile bool s_scan_busy;
 static volatile bool s_scan_pending;
 static TaskHandle_t s_scan_task;
 static TaskHandle_t s_watch_task;   /* decode-stall watchdog (see player_watch_task) */
+
+/* --- Random mode: Fisher-Yates shuffle bag -----------------------------
+ * Random mode consumes a PRIVATE PERMUTATION of the playlist indices rather
+ * than drawing esp_random()%cnt at every track end. A pure draw has no memory:
+ * it can repeat one track several times in a short span while others rarely
+ * get picked. A bag guarantees every entry appears exactly once per cycle
+ * (unbiased Fisher-Yates / Knuth-Durstenfeld), with a de-dup swap at the cycle
+ * boundary. The published playlist itself stays read-only; only this index
+ * order is permuted. Both the UI task (manual next) and the decode task
+ * (natural end / error advance) consume the bag, so all access is serialized
+ * by s_shuf_mux. */
+static uint16_t s_shuf_order[PLAYER_SCAN_MAX];
+static int s_shuf_count;              /* list size the bag was built for */
+static int s_shuf_pos;                /* next slot to consume */
+static int s_shuf_last = -1;          /* last index picked through the bag */
+static uint32_t s_shuf_ver;           /* playlist version the bag was built for */
+static SemaphoreHandle_t s_shuf_mux;
 
 /* The whole-card cache is validated by a SOURCE SIGNATURE, not by the cache
  * file's own attributes. The signature is an FNV-1a 32-bit hash folded from
@@ -1159,7 +1177,8 @@ static void close_track(void);
 
 /* Forward declaration: decide_next_index() is the single source of truth for
  * mode-based track selection; decode_loop() (defined above) calls it. */
-static int decide_next_index(player_repeat_t mode, int ended_index, int cnt);
+static int decide_next_index(player_repeat_t mode, int ended_index, int cnt,
+                             uint32_t ver);
 
 static bool open_track(void)
 {
@@ -1857,13 +1876,14 @@ static void decode_loop(void)
                          s_fail_count);
                 break;
             }
-            const int cnt = s_playlist->count;
+            playlist_t *pl = s_playlist;   /* one snapshot: count + version agree */
+            const int cnt = pl->count;
             if (cnt <= 0) {
                 break;   /* no list to advance to: stop with the error visible */
             }
             /* 与自然结束一致：错误前进也走显式 index + decide_next_index，
              * 让随机/单曲（错误时落到下一曲）在错误分支同样生效。 */
-            const int next = decide_next_index(s_repeat, s_index, cnt);
+            const int next = decide_next_index(s_repeat, s_index, cnt, pl->version);
             if (next < 0) {
                 break;
             }
@@ -1891,8 +1911,9 @@ static void decode_loop(void)
         hw_audio_drain_blocking();
         ESP_LOGI(TAG, "[DRAINDBG] natural-end drain done: pending=%u B playing=%d",
                  (unsigned)hw_audio_pending(), (int)hw_audio_is_playing());
-        const int cnt = s_playlist->count;
-        const int next = decide_next_index(s_repeat, s_index, cnt);
+        playlist_t *pl = s_playlist;   /* one snapshot: count + version agree */
+        const int cnt = pl->count;
+        const int next = decide_next_index(s_repeat, s_index, cnt, pl->version);
         if (next < 0) {
             break;
         }
@@ -2025,8 +2046,104 @@ void player_set_autopause_on_route_change(bool on)
     s_autopause_route_change = on;
 }
 
+/* Rebuild the bag for `cnt` entries with an unbiased Fisher-Yates pass.
+ * `last` is the track just played: if it landed in slot 0 we swap it deeper,
+ * so the boundary between two cycles never repeats a track back-to-back.
+ * Caller holds s_shuf_mux. */
+static void shuffle_bag_build(int cnt, uint32_t ver, int last)
+{
+    if (cnt > PLAYER_SCAN_MAX) {
+        cnt = PLAYER_SCAN_MAX;
+    }
+    for (int i = 0; i < cnt; i++) {
+        s_shuf_order[i] = (uint16_t)i;
+    }
+    for (int i = cnt - 1; i > 0; i--) {
+        const int j = (int)(esp_random() % (uint32_t)(i + 1));
+        const uint16_t tmp = s_shuf_order[i];
+        s_shuf_order[i] = s_shuf_order[j];
+        s_shuf_order[j] = tmp;
+    }
+    if (cnt > 1 && last >= 0 && last < cnt &&
+        s_shuf_order[0] == (uint16_t)last) {
+        const int j = 1 + (int)(esp_random() % (uint32_t)(cnt - 1));
+        const uint16_t tmp = s_shuf_order[0];
+        s_shuf_order[0] = s_shuf_order[j];
+        s_shuf_order[j] = tmp;
+    }
+    s_shuf_count = cnt;
+    s_shuf_ver = ver;
+    s_shuf_pos = 0;
+}
+
+/* Invalidate the permutation so the next random pick rebuilds it from the
+ * current playlist. Called on every repeat-mode change. */
+static void shuffle_bag_reset(void)
+{
+    if (s_shuf_mux == NULL) {
+        return;
+    }
+    xSemaphoreTake(s_shuf_mux, portMAX_DELAY);
+    s_shuf_count = 0;
+    s_shuf_pos = 0;
+    s_shuf_last = -1;
+    xSemaphoreGive(s_shuf_mux);
+}
+
+/* Next track in random mode. `ended_index` is the track being left (-1 =
+ * unknown): a manual list jump can put us off the bag's expected path, so
+ * also keep the current slot from replaying that track. */
+static int shuffle_bag_next(int ended_index, int cnt, uint32_t ver)
+{
+    if (cnt <= 0) {
+        return -1;
+    }
+    if (cnt > PLAYER_SCAN_MAX) {
+        cnt = PLAYER_SCAN_MAX;
+    }
+    if (cnt == 1) {
+        return 0;   /* single-entry list degenerates */
+    }
+
+    if (s_shuf_mux != NULL) {
+        xSemaphoreTake(s_shuf_mux, portMAX_DELAY);
+    }
+    if (s_shuf_count != cnt || s_shuf_ver != ver || s_shuf_pos >= s_shuf_count) {
+        shuffle_bag_build(cnt, ver, ended_index >= 0 ? ended_index : s_shuf_last);
+    }
+    int pos = s_shuf_pos;
+    if (pos < cnt && ended_index >= 0 && ended_index < cnt &&
+        s_shuf_order[pos] == (uint16_t)ended_index) {
+        if (pos + 1 < cnt) {
+            const int j = pos + 1 + (int)(esp_random() % (uint32_t)(cnt - pos - 1));
+            const uint16_t tmp = s_shuf_order[pos];
+            s_shuf_order[pos] = s_shuf_order[j];
+            s_shuf_order[j] = tmp;
+        } else {
+            /* Last slot collides (e.g. the user jumped onto that exact track):
+             * there is no later slot to swap with, so reshuffle — the build
+             * de-dups slot 0 against `ended_index`. */
+            shuffle_bag_build(cnt, ver, ended_index);
+            pos = 0;
+        }
+    }
+    const int idx = (pos < cnt) ? (int)s_shuf_order[pos] : 0;
+    s_shuf_pos = pos + 1;
+    s_shuf_last = idx;
+    if (s_shuf_mux != NULL) {
+        xSemaphoreGive(s_shuf_mux);
+    }
+    ESP_LOGD(TAG, "[SHUF] slot %d/%d -> %d (ver=%u)", pos + 1, cnt, idx,
+             (unsigned)ver);
+    return idx;
+}
+
 void player_init(void)
 {
+    s_shuf_mux = xSemaphoreCreateMutex();
+    if (s_shuf_mux == NULL) {
+        ESP_LOGE(TAG, "[ERROR] shuffle mutex create FAILED");
+    }
     /* Survives RTC WDT / brownout / software resets. A PLAYING state here
      * means the previous run died mid-track without a clean stop. */
     if (s_snapshot.magic == PLAYER_SNAPSHOT_MAGIC) {
@@ -2373,12 +2490,14 @@ void player_set_repeat_mode(player_repeat_t mode)
         return;   /* ignore anything outside the valid enum range */
     }
     s_repeat = mode;
+    shuffle_bag_reset();   /* a fresh random session starts with a fresh bag */
     ESP_LOGI(TAG, "repeat mode -> %s", repeat_mode_text());
 }
 
 void player_repeat_toggle(void)
 {
     s_repeat = (player_repeat_t)(((int)s_repeat + 1) % (PLAYER_REPEAT_RANDOM + 1));
+    shuffle_bag_reset();
     ESP_LOGI(TAG, "repeat mode -> %s", repeat_mode_text());
 }
 
@@ -2525,26 +2644,23 @@ static int player_step(int dir)
  *           instead of silently stopping after one track: that "list does not
  *           advance / stuck at the boundary" regression is why the original
  *           -1-return-on-(s_index<0) path was removed.
- *   - RANDOM: a random entry, never the just-ended one when the list holds more
- *           than one; the single-element list degenerates to track 0.
+ *   - RANDOM: the next entry of a Fisher-Yates shuffle bag — every track once
+ *           per cycle, never the just-ended one (also across cycles and after
+ *           a manual list jump); the single-element list degenerates to track 0.
+ *           `ver` is the playlist version so a rescan rebuilds the bag.
  *   - ONE is NOT handled here: single-track loop replays the file IN PLACE
  *           (rewind_track) before this function is ever reached, so callers
  *           must branch on PLAYER_REPEAT_ONE separately.
- * Pure (no playback state touched): safe to call from any task. */
-static int decide_next_index(player_repeat_t mode, int ended_index, int cnt)
+ * Safe to call from any task: non-random branches are stateless, the random
+ * branch serializes bag access with its own short-lived mutex. */
+static int decide_next_index(player_repeat_t mode, int ended_index, int cnt,
+                             uint32_t ver)
 {
     if (cnt <= 0) {
         return -1;
     }
     if (mode == PLAYER_REPEAT_RANDOM) {
-        if (cnt > 1) {
-            int n;
-            do {
-                n = (int)(esp_random() % (uint32_t)cnt);
-            } while (n == ended_index);
-            return n;
-        }
-        return 0;
+        return shuffle_bag_next(ended_index, cnt, ver);
     }
     /* PLAYER_REPEAT_ALL (and any unknown mode): sequential, wrapping. */
     if (ended_index < 0) {
@@ -2563,18 +2679,19 @@ static int decide_next_index(player_repeat_t mode, int ended_index, int cnt)
 
 int player_next(void)
 {
-    /* In random mode a manual next picks a random entry (never the current
-     * one when the list holds more than one); prev stays sequential so the
-     * user can always step back through the list order. Both go through
-     * decide_next_index() so manual navigation and natural-end auto-advance
-     * share one mode decision. */
+    /* In random mode a manual next takes the next entry of the shuffle bag
+     * (never the current one when the list holds more than one); prev stays
+     * sequential so the user can always step back through the list order.
+     * Both go through decide_next_index() so manual navigation and natural-end
+     * auto-advance share one mode decision. */
     if (s_repeat == PLAYER_REPEAT_RANDOM) {
-        const int cnt = player_scan_count();
+        playlist_t *pl = s_playlist;   /* one snapshot: count + version agree */
+        const int cnt = pl->count;
         if (cnt <= 0) {
             return -1;
         }
         const int cur = player_current_index();
-        const int i = decide_next_index(s_repeat, cur, cnt);
+        const int i = decide_next_index(s_repeat, cur, cnt, pl->version);
         if (i >= 0 && s_state != PLAYER_IDLE) {
             ESP_LOGI(TAG, "[MODE] manual next (random): %d -> %d", cur, i);
             player_play_index(i);
