@@ -121,8 +121,10 @@ float hw_audio_get_master_gain_db(void);
  * init); decoded PCM is resampled to it inside hw_audio_write_pcm, so a rate
  * change NEVER disables/rebuilds the channel — this removes the in-playback
  * out-link stop/start that wedged the ESP32 DMA on mixed-rate playlists.
- * Call once per track (its first decoded frame). A no-op when the decoder rate
- * already matches the fixed I2S rate. */
+ * Call once per track (its first decoded frame): it records the rate only. The
+ * active output is synced lazily on the next PCM write, so a mid-track speaker
+ * <-> Bluetooth switch cannot strand either output on the old route's rate.
+ * A decoder rate equal to the fixed I2S rate needs no resampler state. */
 void hw_audio_set_sample_rate(uint32_t sample_rate_hz);
 
 /* Mark/unmark the MP3 player as the owner of the I2S bus. Claiming resets the

@@ -91,14 +91,16 @@ static bool s_flush_fadeout;
 #define I2S_DMA_DRAIN_MS    350
 
 /* PCM ring between the DSP (decode task) and the DMA writer task: 32 KB
- * (~186 ms at 44.1 kHz stereo). Sizing rationale: the 48 kHz -> 44.1 kHz
- * resample path runs the producer at ~25 ms/frame against a 24 ms frame budget,
- * so SD-read jitter (measured 4 KB reads ~25-30 ms, >50 ms under SPI2
- * contention) used to drain the 16 KB / 93 ms ring and make the writer feed
- * silence mid-song ("[AUDIO] I2S underrun: ring empty while playing"). 32 KB
- * doubles the jitter absorption. This ring is the only buffer in front of the
- * ~279 ms DMA ring; cost is pipeline latency one-for-one on track-end drain /
- * pause / stop tail (+93 ms), which the seam flush already waits out. */
+ * (~186 ms at 44.1 kHz stereo). It absorbs SD-read jitter (measured 4 KB reads
+ * ~25-30 ms, >50 ms under SPI2 contention). It used to drain mid-song because
+ * the 48 kHz -> 44.1 kHz stereo q1 resampler pushed the producer to ~25.5 ms
+ * against a 24 ms frame budget ("[AUDIO] I2S underrun: ring empty while
+ * playing"). The speaker path now downmixes to mono and uses an 8-tap sinc
+ * (q0), bringing the steady producer cost back under budget; the ring is kept
+ * at 32 KB for jitter, not to mask a permanent deficit. This ring is the only
+ * buffer in front of the ~279 ms DMA ring; cost is pipeline latency
+ * one-for-one on track-end drain / pause / stop tail (+93 ms), which the seam
+ * flush already waits out. */
 #define PCM_RING_BYTES       (32 * 1024)
 
 /* The BYTEBUF ring coalesces consecutive 1 KB producer chunks into one large
@@ -175,24 +177,38 @@ static int16_t s_seam_silence[256 * 2];
 /* SpeexDSP fixed-point resampler state (decoder rate -> fixed I2S rate).
  * Recreated per track (its history is the seam boundary), so no sample bleeds
  * across tracks. Under OUTSIDE_SPEEX + FIXED_POINT it is a self-contained,
- * arbitrary-rate resampler (cubic-interpolated sinc).
+ * arbitrary-rate resampler (windowed-sinc FIR).
  *
- * QUALITY NOTE: quality scales the FIR filter length (and sinc-table size), so
- * it scales CPU ~linearly. On ESP32 (no FPU; fixed-point MACs) q5 processes one
- * 1152-sample stereo frame in ~22 ms — more than the 24 ms of audio it emits,
- * so the decode task becomes the bottleneck, the 279 ms DMA ring drains, and
- * "I2S write gap" underrun warnings appear. q1 (filt_len 16) is ~5x cheaper,
- * still a true windowed-sinc (vastly better than the old linear interpolator),
- * and leaves huge real-time slack for decode + DSP on core 0. */
-#define RESAMP_QUALITY     1      /* 0..10; ESP32 sweet spot (fast + sinc quality) */
+ * Speaker output is MONO: we downmix (L+R)/2 BEFORE resampling, so Speex runs
+ * on ONE channel instead of two. Speex is linear, so downmix-then-resample
+ * equals resample-then-downmix (fixed-point rounding differs by <= 1 LSB);
+ * the mono result is duplicated to both slots before the existing stereo DSP
+ * chain. This halves resampler CPU, which was the steady 48 kHz -> 44.1 kHz
+ * producer deficit (~25.5 ms/frame against a 24 ms budget -> I2S underruns).
+ *
+ * QUALITY NOTE: quality scales the FIR length. q5 (80-tap) costs ~22 ms/frame
+ * on ESP32; q1 (16-tap) ~4.4 ms; q0 (8-tap, 0.83 downsample bandwidth) halves
+ * q1 again. Mono + q0 keeps a true windowed-sinc filter while fitting the
+ * 24 ms frame budget with margin. No custom interpolator is used. */
+#define RESAMP_QUALITY     0      /* 0..10; 8-tap sinc, mono speaker path */
 static SpeexResamplerState *s_resamp = NULL;  /* NULL => bypass */
 static bool                s_resamp_active;   /* true: src_rate != s_rate */
+/* Native rate declared by the current track. The ACTIVE output picks this up
+ * lazily in hw_audio_write_pcm(), so a route switch mid-track cannot strand
+ * either output with the other route's rate. Only the decode task writes it. */
+static volatile uint32_t s_dec_rate;
+/* Source rate the current Speex state was built for; s_rate means "bypass,
+ * already up to date" (no state allocated). */
+static uint32_t s_resamp_rate;
 
-/* Resampler output scratch (interleaved L/R int16). It is the DSP+DMA source,
- * so PSRAM is fine and keeps DRAM free. Sized for the largest realistic
- * upsample ratio (8 kHz -> 44.1 kHz ~5.5x) on a 1152-frame MP3 chunk, plus
- * headroom. */
-#define RESAMP_MAX_FRAMES  7680
+/* Scratch for the mono speaker resampler. Input is one decoded MP3 frame
+ * (max 1152 samples/channel); output is sized for the largest realistic
+ * upsample (8 kHz -> 44.1 kHz ~5.5x) plus headroom. s_rs_buf is the stereo
+ * (duplicated) feed for the existing DSP chain. All in PSRAM: no DRAM cost. */
+#define RESAMP_MAX_INPUT_FRAMES 1152
+#define RESAMP_MAX_FRAMES       7680
+EXT_RAM_BSS_ATTR static int16_t s_rs_mono_in[RESAMP_MAX_INPUT_FRAMES];
+EXT_RAM_BSS_ATTR static int16_t s_rs_mono_out[RESAMP_MAX_FRAMES];
 EXT_RAM_BSS_ATTR static int16_t s_rs_buf[RESAMP_MAX_FRAMES * 2];
 
 /* Tear down the resampler and drop to bypass (frees DRAM, no resampling). */
@@ -203,6 +219,37 @@ static void resamp_free(void)
         s_resamp = NULL;
     }
     s_resamp_active = false;
+    s_resamp_rate = 0;
+}
+
+/* (Re)arm the speaker resampler for `src_rate -> s_rate`. Called only from the
+ * decode task on the first PCM write of a track, or after a route switch back
+ * to speaker. No lock needed: this task is the sole owner of the resampler. */
+static void resamp_arm(uint32_t src_rate)
+{
+    resamp_free();
+    s_resamp_rate = src_rate;   /* remember even on bypass / init failure */
+    if (src_rate == s_rate) {
+        return;                 /* exact match: bypass, zero overhead */
+    }
+    int err = 0;
+    /* Mono: the speaker path downmixes before resampling; BT never uses Speex. */
+    s_resamp = speex_resampler_init(1, src_rate, s_rate,
+                                    RESAMP_QUALITY, &err);
+    if (err != 0 || s_resamp == NULL) {
+        /* Speex may return a partially built state with err != 0. Destroy it
+         * through resamp_free() instead of dropping the pointer on the floor,
+         * so repeated rate switches cannot leak resampler states. */
+        ESP_LOGE(TAG, "speex resampler init failed (rate %u, err %d: %s)",
+                 (unsigned)src_rate, err, speex_resampler_strerror(err));
+        resamp_free();
+        s_resamp_rate = src_rate;  /* do not spam-retry on every PCM frame */
+        return;                    /* fallback: bypass (wrong pitch, no crash) */
+    }
+    speex_resampler_skip_zeros(s_resamp);
+    s_resamp_active = true;
+    ESP_LOGI(TAG, "resampler armed: %u -> %u Hz (speex q=%d)",
+             (unsigned)src_rate, (unsigned)s_rate, RESAMP_QUALITY);
 }
 static volatile bool s_player_active;    /* MP3 player owns the I2S bus */
 
@@ -485,25 +532,22 @@ static const int32_t *vol_active_tab(void)
 /* Forward declarations (defined later in this file). */
 static void audio_update_vol_gain(void);
 static void audio_dsp_reset(void);
-static void resamp_free(void);
 static void hw_audio_on_bt_conn_state(bool connected);
 
 /* Apply a route change: switch the active volume slot to the new route and
  * reset the DSP filter history so the next stream starts clean. Switching
  * away from the speaker parks the channel (BCLK stops) so the MAX98357
- * powers down while Bluetooth owns the output. */
+ * powers down while Bluetooth owns the output. The resampler / BT input rate
+ * are NOT touched here: hw_audio_write_pcm() syncs the ACTIVE output from
+ * s_dec_rate, so neither output can be left configured for the other route. */
 static void audio_apply_route(audio_route_t route)
 {
     if (route == s_route) {
         return;
     }
     s_route = route;
-    if (audio_route_is_bt()) {
-        resamp_free();   /* speaker resampler not needed while BT owns output */
-        /* 路由到 BT: writer 在下一轮自动 pause(BCLK 停,MAX98357 休眠)。
-           扬声器路径不再写它,切回时 resume 即可。 */
-    }
-    /* else: 切回扬声器, writer 在下一轮自动 resume。唤醒 writer 让变动即时生效。 */
+    /* 路由到 BT: writer 在下一轮自动 pause(BCLK 停,MAX98357 休眠)。
+       切回扬声器时 writer 自动 resume;唤醒 writer 让变动即时生效。 */
     if (s_i2s_task != NULL) {
         xTaskNotifyGive(s_i2s_task);
     }
@@ -1709,51 +1753,24 @@ float hw_audio_get_master_gain_db(void)
  * ("plays at first, then nothing, only over I2S" on the second track of a
  * mixed-rate playlist; BT was unaffected because it bypasses I2S entirely).
  *
- * This is the fix for the random-loop / single-loop silence: those modes pick
- * arbitrary or repeat files whose rate differs from the previous track, which
- * used to tear the channel down at the seam. With a fixed I2S rate the
- * channel is enabled once and never torn down between tracks, so the DMA cannot
- * wedge. Correct pitch is preserved by the resampler. */
+ * This only records the rate. The ACTIVE output is configured lazily on the
+ * next PCM write: speaker arms its Speex state there (resetting its history at
+ * the track seam), BT passes its input rate to the SBC resampler. Doing it at
+ * write time is what keeps a mid-track route switch from stranding either
+ * output with the old route's rate — the player declares the rate only once
+ * per track and autopause/resume never re-declares it.
+ *
+ * With a fixed I2S rate the channel is enabled once and never torn down
+ * between tracks, so the DMA cannot wedge. Correct pitch is preserved by the
+ * active output's resampler. */
 void hw_audio_set_sample_rate(uint32_t sample_rate_hz)
 {
     if (sample_rate_hz == 0) {
         return;
     }
-    if (audio_route_is_bt()) {
-        /* BT takes the original PCM; the SBC encoder handles its own rate.
-         * No resampling, no I2S channel involved. */
-        bluetooth_audio_set_sample_rate(sample_rate_hz);
-        return;
-    }
-    /* Speaker route: arm the resampler (or bypass when the decoder rate
-     * already matches the fixed I2S rate). The DSP coefficients stay at the
-     * fixed I2S rate (s_rate) because all PCM is resampled to it before the
-     * DSP chain runs. The resampler is recreated per track call, which also
-     * resets its history at the seam so no sample bleeds across tracks. */
-    if (sample_rate_hz == s_rate) {
-        resamp_free();             /* 1:1: bypass, zero overhead */
-        return;
-    }
-    /* (Re)create the SpeexDSP resampler for this track's rate -> fixed I2S rate.
-     * It is a self-contained fixed-point arbitrary-rate resampler, so no custom
-     * (buggy) ratio math is needed. */
-    resamp_free();
-    int err = 0;
-    s_resamp = speex_resampler_init(2, sample_rate_hz, s_rate,
-                                    RESAMP_QUALITY, &err);
-    if (err != 0 || s_resamp == NULL) {
-        /* Speex may return a partially built state with err != 0. Destroy it
-         * through resamp_free() instead of dropping the pointer on the floor,
-         * so repeated rate switches cannot leak resampler states. */
-        ESP_LOGE(TAG, "speex resampler init failed (rate %u, err %d: %s)",
-                 (unsigned)sample_rate_hz, err, speex_resampler_strerror(err));
-        resamp_free();             /* fallback: bypass (wrong pitch, no crash) */
-        return;
-    }
-    speex_resampler_skip_zeros(s_resamp);   /* drop startup latency padding */
-    s_resamp_active = true;
-    ESP_LOGI(TAG, "resampler armed: %u -> %u Hz (speex q=%d)",
-             (unsigned)sample_rate_hz, (unsigned)s_rate, RESAMP_QUALITY);
+    s_dec_rate = sample_rate_hz;
+    /* No route branch here on purpose: hw_audio_write_pcm() is the single
+     * place that mutates resampler state, so route changes cannot race it. */
 }
 
 /* Drop the previous pass's queued audio so a repeat-one replay starts clean.
@@ -1862,41 +1879,40 @@ void hw_audio_pipeline_switch(void)
     hw_audio_flush_wait(hw_audio_flush_begin(true));  /* fade old PCM to zero */
 }
 
-/* Resample `pairs_in` stereo L/R pairs (decoder native rate) to the fixed I2S
- * rate via SpeexDSP (2-channel interleaved int16). State persists inside the
- * SpeexResamplerState across calls, so the resampled stream is continuous
- * across MP3 frames; the resampler is recreated per track to reset that history
- * at the seam. Returns the number of output pairs written into `out` (at most
- * RESAMP_MAX_FRAMES). Caller guarantees pairs_in > 0 and s_resamp != NULL. */
-static size_t resamp_process_pairs(const int16_t *in, size_t pairs_in,
-                                   int16_t *out)
+/* Resample `in_n` MONO samples (decoder native rate) to the fixed I2S rate via
+ * SpeexDSP. State persists across calls, so the stream is continuous across
+ * MP3 frames; the resampler is recreated per track to reset history at seams.
+ * Returns the number of output samples in `out` (at most RESAMP_MAX_FRAMES).
+ * Caller guarantees in_n > 0, in_n <= RESAMP_MAX_INPUT_FRAMES, s_resamp != NULL. */
+static size_t resamp_process_mono(const int16_t *in, size_t in_n,
+                                  int16_t *out)
 {
     const spx_int16_t *src = (const spx_int16_t *)in;
     spx_int16_t *dst = (spx_int16_t *)out;
     spx_uint32_t produced = 0;
     spx_uint32_t consumed = 0;
 
-    /* Feed the whole frame; SpeexDSP buffers internally and emits as much output
-     * as fits. Loop only if the output scratch filled before all input was
-     * consumed (won't happen for our 8k..48k / 1152-sample frames). */
-    while (consumed < (spx_uint32_t)pairs_in) {
-        spx_uint32_t in_arg  = (spx_uint32_t)pairs_in - consumed;
+    /* Feed the whole frame; SpeexDSP buffers internally and emits as much as
+     * fits. Loop only if output scratch filled before all input was consumed
+     * (won't happen for our 8k..48k / 1152-sample frames). */
+    while (consumed < (spx_uint32_t)in_n) {
+        spx_uint32_t in_arg  = (spx_uint32_t)in_n - consumed;
         spx_uint32_t out_arg = RESAMP_MAX_FRAMES - produced;
         if (out_arg == 0) {
             break;   /* defensive: output scratch exhausted */
         }
-        int err = speex_resampler_process_interleaved_int(
-            s_resamp, src + consumed * 2, &in_arg,
-            dst + produced * 2, &out_arg);
+        int err = speex_resampler_process_int(
+            s_resamp, 0, src + consumed, &in_arg,
+            dst + produced, &out_arg);
         consumed += in_arg;
         produced += out_arg;
         if (err != 0 || in_arg == 0) {
             break;   /* error or no progress -> stop */
         }
     }
-    if (consumed < (spx_uint32_t)pairs_in) {
-        ESP_LOGW(TAG, "resampler: dropped %u input pairs (scratch full)",
-                 (unsigned)((spx_uint32_t)pairs_in - consumed));
+    if (consumed < (spx_uint32_t)in_n) {
+        ESP_LOGW(TAG, "resampler: dropped %u input samples (scratch full)",
+                 (unsigned)((spx_uint32_t)in_n - consumed));
     }
     return (size_t)produced;
 }
@@ -1938,16 +1954,43 @@ audio_write_result_t hw_audio_write_pcm(int16_t *stereo_frames, size_t frames)
      * to exactly one destination for this whole call. */
     const bool bt_out = (s_route == AUDIO_ROUTE_BT);
 
+    /* Sync the ACTIVE output to the decoder rate declared for this track.
+     * Doing this in the decode task (the only writer of both resampler
+     * states) means a route switch mid-track cannot leave BT on its default
+     * 44.1 kHz or the speaker on a freed/wrong-rate resampler. Both helpers
+     * no-op when already configured, so this is one compare on the hot path. */
+    if (bt_out) {
+        if (s_dec_rate != 0) {
+            bluetooth_audio_set_sample_rate(s_dec_rate);
+        }
+    }
+    else if (s_dec_rate != 0 && s_resamp_rate != s_dec_rate) {
+        resamp_arm(s_dec_rate);
+    }
+
     const int32_t g_target = s_vol_gain;    /* Q15 target logarithmic gain */
     int32_t g = s_vol_gain_sm;              /* smoothed gain to apply */
 
-    /* Speaker path: resample the decoder's native rate to the fixed I2S rate
-     * before DSP. BT takes the original PCM (SBC encodes its own rate), so it
-     * is skipped here. dsp_buf/dsp_frames are what the DSP chain + DMA run on. */
+    /* Speaker path: downmix to MONO before resampling (the amp is mono, and
+     * Speex is linear so this equals resample-then-downmix), then duplicate the
+     * resampled mono into both slots so the existing stereo DSP chain is
+     * unchanged. BT takes the original stereo PCM (SBC encodes its own rate),
+     * so it skips this entirely. dsp_buf/dsp_frames are the DSP+DMA source. */
     int16_t *dsp_buf = stereo_frames;
     size_t   dsp_frames = frames;
     if (!bt_out && s_resamp_active && s_resamp != NULL) {
-        dsp_frames = resamp_process_pairs(stereo_frames, frames, s_rs_buf);
+        const size_t in_n = (frames <= RESAMP_MAX_INPUT_FRAMES)
+                              ? frames : RESAMP_MAX_INPUT_FRAMES;
+        for (size_t i = 0; i < in_n; i++) {
+            s_rs_mono_in[i] = (int16_t)(((int32_t)stereo_frames[2 * i]
+                                        + (int32_t)stereo_frames[2 * i + 1]) >> 1);
+        }
+        dsp_frames = resamp_process_mono(s_rs_mono_in, in_n, s_rs_mono_out);
+        for (size_t i = 0; i < dsp_frames; i++) {
+            int16_t m = s_rs_mono_out[i];
+            s_rs_buf[2 * i] = m;
+            s_rs_buf[2 * i + 1] = m;
+        }
         dsp_buf = s_rs_buf;
     }
     size_t n = dsp_frames * 2;
