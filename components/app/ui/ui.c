@@ -585,14 +585,40 @@ void ui_volume_change(int dir)
     set_action(buf);
 }
 
-/* One call for every backlight entry point: step (one gamma level per press,
- * so equal presses feel uniform to the eye) + settings-copy sync + debounced
- * persist + toast. Centralising this keeps the settings row and the ebook
- * reader's ↑↓ handler in lockstep — otherwise the settings page would show a
- * stale value and step from the wrong base after a reader-side change. */
+/* One call for every backlight entry point: fine 1% per tap, accelerating to
+ * 2/5/10% while held (same run-based scheme as ui_volume_step()), so the 100
+ * levels can be swept quickly without losing tap precision. Settings ←/→ and
+ * the ebook reader's ↑↓ both funnel through here, staying in lockstep. */
+#define UI_BL_RUN_GAP_MS     400    /* idle this long = a new press run */
+#define UI_BL_ACCEL2_MS      700    /* held past this: 2% per repeat */
+#define UI_BL_ACCEL3_MS      1600   /* held past this: 5% per repeat */
+#define UI_BL_ACCEL4_MS      2800   /* held past this: 10% per repeat */
+
+static int      s_bl_run_dir;      /* +1 / -1 direction of the current run */
+static uint32_t s_bl_run_ms;       /* tick when the current run began */
+
 void ui_backlight_change(int dir)
 {
-    const uint8_t pct = hw_lcd_step_backlight((int8_t)(dir > 0 ? 1 : -1));
+    const int sign = (dir > 0) ? 1 : -1;
+    const uint32_t now = lv_tick_get();
+
+    /* New run on direction change or after a release gap; otherwise the run
+     * keeps aging so a long hold accelerates. */
+    if (sign != s_bl_run_dir || lv_tick_elaps(s_bl_run_ms) > UI_BL_RUN_GAP_MS) {
+        s_bl_run_dir = sign;
+        s_bl_run_ms = now;
+    }
+    const uint32_t held = lv_tick_elaps(s_bl_run_ms);
+    int step = 1;
+    if (held >= UI_BL_ACCEL4_MS) {
+        step = 10;
+    } else if (held >= UI_BL_ACCEL3_MS) {
+        step = 5;
+    } else if (held >= UI_BL_ACCEL2_MS) {
+        step = 2;
+    }
+
+    const uint8_t pct = hw_lcd_step_backlight((int8_t)(sign * step));
     ui_settings_set_backlight_percent(pct);
     char buf[24];
     snprintf(buf, sizeof(buf), "背光 %u%%", (unsigned)pct);

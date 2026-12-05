@@ -95,13 +95,10 @@ static void backlight_lut_init(void)
     }
 }
 
-/* Map a 0..100 % brightness to the nearest LUT level (0..BL_LUT_STEPS). */
+/* With 100 levels, a percentage is the LUT level itself (1% per step). */
 static inline uint8_t bl_percent_to_step(uint8_t percent)
 {
-    if (percent > 100) {
-        percent = 100;
-    }
-    return (uint8_t)(((uint16_t)percent * BL_LUT_STEPS + 50) / 100);
+    return percent > 100 ? 100 : percent;
 }
 
 /* Map a 0..100 % brightness to a 10-bit LEDC duty via the gamma LUT. */
@@ -550,8 +547,8 @@ static void backlight_init(void)
     s_bl_inited = true;
 }
 
-/* Set backlight brightness as a percentage (0..100). Clamped to range and
- * snapped to the nearest gamma level. Kept for config restore / legacy callers. */
+/* Set backlight brightness as a percentage (0..100). With 100 levels this is
+ * a direct 1% step on the gamma curve. Kept for config restore / callers. */
 void hw_lcd_set_backlight(uint8_t percent)
 {
     if (!s_bl_inited) {
@@ -581,7 +578,7 @@ uint8_t hw_lcd_step_backlight(int8_t delta)
     const uint32_t duty = s_bl_lut[s_bl_step];
     ESP_ERROR_CHECK(ledc_set_duty(LEDC_LOW_SPEED_MODE, BL_LEDC_CHANNEL, duty));
     ESP_ERROR_CHECK(ledc_update_duty(LEDC_LOW_SPEED_MODE, BL_LEDC_CHANNEL));
-    return (uint8_t)(((uint16_t)s_bl_step * 100 + (BL_LUT_STEPS / 2)) / BL_LUT_STEPS);
+    return s_bl_step;
 }
 
 /* Set the backlight directly by level (0..BL_LUT_STEPS). */
@@ -607,10 +604,7 @@ uint8_t hw_lcd_get_backlight_step(void)
 
 uint8_t hw_lcd_get_backlight(void)
 {
-    if (!s_bl_inited) {
-        return 0;
-    }
-    return (uint8_t)(((uint16_t)s_bl_step * 100 + (BL_LUT_STEPS / 2)) / BL_LUT_STEPS);
+    return s_bl_inited ? s_bl_step : 0;
 }
 
 bool hw_lcd_first_flush_done(void)

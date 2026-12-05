@@ -25,12 +25,12 @@ void hw_lcd_display_on(void);
 /* True once the first frame has been pushed to the panel. */
 bool hw_lcd_first_flush_done(void);
 
-/* Number of discrete backlight levels (0..HW_LCD_BACKLIGHT_STEPS). The gamma
- * LUT in lcd.c has HW_LCD_BACKLIGHT_STEPS + 1 entries. */
-#define HW_LCD_BACKLIGHT_STEPS   32
+/* Number of discrete backlight levels (0..HW_LCD_BACKLIGHT_STEPS). 100 levels
+ * give 1% steps; the gamma LUT in lcd.c has steps + 1 entries. */
+#define HW_LCD_BACKLIGHT_STEPS   100
 
 /* Set backlight brightness as a percentage (0..100) via PWM on PIN_NUM_LCD_BL.
- * Snapped to the nearest gamma level. Kept for config restore / legacy callers. */
+ * 1% per step on the gamma curve. Kept for config restore / callers. */
 void hw_lcd_set_backlight(uint8_t percent);
 
 /* Step the backlight by delta levels (negative = dimmer) and apply it at once.
