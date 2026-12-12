@@ -276,17 +276,55 @@ static const char *const s_panel_labels[PLAYER_PANEL_NBTN] = {
 static const char *ui_panel_btn_text(int i)
 {
     if (i == 1) {
-        /* Play/pause control: show the action it will perform. */
+        /* Play/pause control: show the action it will perform. While idle,
+         * the button becomes "去选歌" so the panel still has one useful
+         * action instead of four no-ops that only toast "未播放". */
         switch (player_state()) {
-        case PLAYER_PLAYING: return "⏸";   /* tap to pause */
-        case PLAYER_PAUSED:  return "▶";   /* tap to resume */
-        default:             return "▶";   /* tap to play */
+        case PLAYER_PLAYING: return "⏸";               /* tap to pause */
+        case PLAYER_PAUSED:  return "▶";               /* tap to resume */
+        default:             return UI_STR_PICK_MUSIC;  /* tap to pick songs */
         }
     }
     if (i == 4) {
         return ui_repeat_text();   /* repeat mode: 列表/单曲/随机 */
     }
     return s_panel_labels[i];      /* ⏮ / ⏭ / ⏹ */
+}
+
+/* Slot 1 is one glyph while playing/paused (⏸/▶) and three glyphs while idle
+ * (去选歌). Its width follows the live state; the row is re-laid out whenever
+ * that changes so the single glyph never leaves a wide gap before 下一首. */
+static int ui_panel_btn_w(int i)
+{
+    if (i == 1 && player_state() == PLAYER_IDLE) {
+        return ui_label_width_px(UI_STR_PICK_MUSIC);
+    }
+    return ui_label_width_px(s_panel_labels[i]);
+}
+
+static int s_panel_slot_w[PLAYER_PANEL_NBTN];
+
+/* (Re)compute the five slots from current label widths and apply them to the
+ * already-created buttons. Called at build time and on idle <-> playing
+ * transitions; gap stays a uniform 12 px and the row stays centered. */
+static void ui_panel_relayout(void)
+{
+    const int gap = 12;
+    int total = 0;
+    for (int i = 0; i < PLAYER_PANEL_NBTN; i++) {
+        s_panel_slot_w[i] = ui_panel_btn_w(i);
+        total += s_panel_slot_w[i];
+    }
+    /* Use the declared width: lv_obj_get_width() is still empty before the
+     * first layout pass, which would push the row off the left edge. */
+    int x = (UI_PANEL_W - total - gap * (PLAYER_PANEL_NBTN - 1)) / 2;
+    for (int i = 0; i < PLAYER_PANEL_NBTN; i++) {
+        if (s_ui.pl_panel_btn[i] != NULL) {
+            lv_obj_set_pos(s_ui.pl_panel_btn[i], x, 72);
+            lv_obj_set_size(s_ui.pl_panel_btn[i], s_panel_slot_w[i], LV_SIZE_CONTENT);
+        }
+        x += s_panel_slot_w[i] + gap;
+    }
 }
 
 /* Build the floating panel once at startup (sibling of the battery gauge on
@@ -339,38 +377,16 @@ void ui_player_build_panel(void)
     lv_obj_set_style_text_font(s_ui.pl_panel_vol, UI_FONT, 0);
     lv_obj_set_style_text_color(s_ui.pl_panel_vol, lv_color_hex(UI_COLOR_TEXT_DIM), 0);
 
-    /* Evenly distribute the five controls: fixed-width slots left 4 px /
-     * 20 px alternating gaps (3-char vs 2-char labels); laying the row out
-     * from the exact label widths with a uniform gap and centered margins
-     * makes every inter-button gap identical whatever the labels read. */
-    int s_panel_x[PLAYER_PANEL_NBTN];
-    {
-        const int gap = 12;
-        /* Use the declared panel width: lv_obj_get_width() would return the
-         * laid-out coords box, still empty at build time (the panel is created
-         * before the first layout pass), pushing the row off the left edge. */
-        const int pw = UI_PANEL_W;
-        int total = 0;
-        for (int i = 0; i < PLAYER_PANEL_NBTN; i++) {
-            total += ui_label_width_px(s_panel_labels[i]);
-        }
-        int x = (pw - total - gap * (PLAYER_PANEL_NBTN - 1)) / 2;
-        for (int i = 0; i < PLAYER_PANEL_NBTN; i++) {
-            s_panel_x[i] = x;
-            x += ui_label_width_px(s_panel_labels[i]) + gap;
-        }
-    }
+    /* Buttons are laid out by ui_panel_relayout() once they all exist. */
     for (int i = 0; i < PLAYER_PANEL_NBTN; i++) {
         lv_obj_t *btn = lv_label_create(panel);
         lv_label_set_text(btn, ui_panel_btn_text(i));
         lv_label_set_long_mode(btn, LV_LABEL_LONG_MODE_CLIP);
-        lv_obj_set_pos(btn, s_panel_x[i], 72);
-        lv_obj_set_size(btn, ui_label_width_px(s_panel_labels[i]),
-                        LV_SIZE_CONTENT);
         lv_obj_set_style_text_font(btn, UI_FONT, 0);
         lv_obj_set_style_text_color(btn, lv_color_hex(UI_COLOR_TEXT_DIM), 0);
         s_ui.pl_panel_btn[i] = btn;
     }
+    ui_panel_relayout();
 
     s_panel_open = false;
 
@@ -417,6 +433,11 @@ void ui_player_refresh_panel(void)
     ui_format_volume(s_panel_vol_buf, sizeof(s_panel_vol_buf), true);
     ui_theme_text_set(s_ui.pl_panel_vol, s_panel_vol_buf);
 
+    /* Idle switches slot 1 to 去选歌 (3 glyphs); playing/paused shows one glyph.
+     * Re-pack the row on that transition so the inter-button gaps stay even. */
+    if (ui_panel_btn_w(1) != s_panel_slot_w[1]) {
+        ui_panel_relayout();
+    }
     for (int i = 0; i < PLAYER_PANEL_NBTN; i++) {
         ui_theme_text_set(s_ui.pl_panel_btn[i], ui_panel_btn_text(i));
         lv_obj_set_style_text_color(s_ui.pl_panel_btn[i],
@@ -437,13 +458,15 @@ static void ui_panel_activate(void)
             set_action(UI_STR_NOT_PLAYING);
         }
         break;
-    case 1:   /* 播放 / 暂停 / 继续 */
+    case 1:   /* 播放 / 暂停 / 继续；空闲时跳到音乐页选歌 */
         if (player_state() != PLAYER_IDLE) {
             player_toggle();
             set_action(player_state() == PLAYER_PLAYING ? UI_STR_PLAYING : UI_STR_PAUSED);
         }
         else {
-            set_action(UI_STR_NOT_PLAYING);
+            ui_go(UI_PAGE_PLAYER);              /* also closes the panel via ui_enter_page */
+            set_action(UI_STR_SEL_MUSIC);       /* toast lands on the freshly built page */
+            return;                             /* ui_enter_page already refreshed */
         }
         break;
     case 2:   /* 下一曲 */
@@ -834,16 +857,25 @@ bool ui_player_panel_open(void)
     return s_panel_open;
 }
 
+void ui_player_panel_close(void)
+{
+    if (!s_panel_open) {
+        return;
+    }
+    s_panel_open = false;
+    lv_obj_add_flag(s_ui.pl_panel, LV_OBJ_FLAG_HIDDEN);
+    ui_mark_dirty();
+}
+
 void ui_player_panel_toggle(void)
 {
-    s_panel_open = !s_panel_open;
     if (s_panel_open) {
-        s_panel_sel = 1;             /* default to play/pause */
-        lv_obj_clear_flag(s_ui.pl_panel, LV_OBJ_FLAG_HIDDEN);
+        ui_player_panel_close();
+        return;
     }
-    else {
-        lv_obj_add_flag(s_ui.pl_panel, LV_OBJ_FLAG_HIDDEN);
-    }
+    s_panel_open = true;
+    s_panel_sel = 1;                 /* default to play/pause */
+    lv_obj_clear_flag(s_ui.pl_panel, LV_OBJ_FLAG_HIDDEN);
     ui_mark_dirty();
 }
 
@@ -871,9 +903,7 @@ bool ui_player_panel_key(uint32_t key)
         ui_mark_dirty();
     }
     else if (key == LV_KEY_ESC) {
-        s_panel_open = false;
-        lv_obj_add_flag(s_ui.pl_panel, LV_OBJ_FLAG_HIDDEN);
-        ui_mark_dirty();
+        ui_player_panel_close();
     }
     return true;
 }

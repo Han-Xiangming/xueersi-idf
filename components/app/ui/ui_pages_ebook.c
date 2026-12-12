@@ -456,9 +456,12 @@ void ui_ebook_list_action(void)
 static void eb_auto_flip_cb(lv_timer_t *t)
 {
     (void)t;
-    /* Stop if we left the reader, the jump overlay took over, A was released,
-     * or we reached the last page. */
+    /* Stop if we left the reader, the jump overlay took over, the floating
+     * playback panel grabbed the keys (A is still physically held while MENU
+     * opens it, so without this guard pages would keep flipping behind the
+     * panel), A was released, or we reached the last page. */
     if (ui_nav_current() != UI_PAGE_EBOOK_READ || s_eb_jump ||
+        ui_player_panel_open() ||
         !hw_button_is_held(LV_KEY_ENTER)) {
         lv_timer_pause(s_eb_auto);
         return;

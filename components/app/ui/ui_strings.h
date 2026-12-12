@@ -35,6 +35,7 @@
 #define UI_STR_NEXT        "下一曲"
 #define UI_STR_STOP        "停止"
 #define UI_STR_LOOP        "循环"
+#define UI_STR_PICK_MUSIC  "去选歌" /* idle panel primary action */
 #define UI_STR_REPEAT_ONE    "单曲"
 #define UI_STR_REPEAT_LIST   "列表"
 #define UI_STR_REPEAT_RANDOM "随机"

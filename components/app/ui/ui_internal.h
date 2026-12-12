@@ -221,6 +221,8 @@ void ui_player_build_panel(void);
 void ui_player_refresh_panel(void);
 bool ui_player_panel_open(void);
 void ui_player_panel_toggle(void);
+/* Force-close the panel (page switches, navigation away from the ebook pages). */
+void ui_player_panel_close(void);
 /* Returns true when the panel is open and consumed the key. */
 bool ui_player_panel_key(uint32_t key);
 

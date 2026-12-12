@@ -753,6 +753,7 @@ static void ui_build_page_content(lv_obj_t *page)
 
 void ui_show_menu(void)
 {
+    ui_player_panel_close();   /* never let the floating panel outlive its page */
     ui_nav_home();
     /* The launcher deliberately keeps its selection (s_launch_sel): exiting a
      * page with B lands on the tile the user entered from, instead of snapping
@@ -772,6 +773,7 @@ void ui_show_menu(void)
  */
 void ui_enter_page(ui_page_t page)
 {
+    ui_player_panel_close();   /* panel is ebook-only; async navigation must not leave it behind */
     lv_obj_add_flag(s_ui.menu_page, LV_OBJ_FLAG_HIDDEN);
     if (s_ui.page) {
         lv_obj_delete(s_ui.page);
