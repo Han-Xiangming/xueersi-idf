@@ -219,6 +219,8 @@ void ui_player_list_marquee(void);
 /* Floating playback panel (MENU key on the ebook pages). */
 void ui_player_build_panel(void);
 void ui_player_refresh_panel(void);
+/* Advance the panel's track-title marquee (pinpoint label update, every tick). */
+void ui_player_panel_marquee(void);
 bool ui_player_panel_open(void);
 void ui_player_panel_toggle(void);
 /* Force-close the panel (page switches, navigation away from the ebook pages). */

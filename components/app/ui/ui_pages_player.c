@@ -65,6 +65,7 @@ typedef enum {
 #define UI_PANEL_Y       64
 #define UI_PANEL_W       296
 #define UI_PANEL_H       136
+#define UI_PANEL_NAME_W  190   /* track-title box; long names marquee inside it */
 
 #define SRC_MAX 128
 /* UI-only source list data (~72 KB): keep it in external PSRAM (EXT_RAM_BSS)
@@ -265,6 +266,14 @@ static const char *ui_repeat_text(void)
 
 static bool s_panel_open;
 static int  s_panel_sel;   /* 0..4, index into the five controls */
+/* Focus fill under each button (transparent unless focused). Kept panel-local:
+ * the panel is the only consumer, so no ui_state_t field is needed. Created in
+ * ui_player_build_panel() alongside the labels and laid out by relayout(). */
+static lv_obj_t *s_panel_btn_bg[PLAYER_PANEL_NBTN];
+/* Track-title marquee: the name box is only 190 px, so long titles scroll
+ * unlike the old CLIP-only label. Driven by ui_player_panel_marquee() each UI
+ * tick, the same way the player/ebook list marquees are. */
+static ui_marquee_t s_panel_mq;
 
 static const char *const s_panel_labels[PLAYER_PANEL_NBTN] = {
     "⏮", "⏸", "⏭", "⏹", UI_STR_LOOP,
@@ -303,27 +312,129 @@ static int ui_panel_btn_w(int i)
 }
 
 static int s_panel_slot_w[PLAYER_PANEL_NBTN];
+static int s_panel_focus_painted = -1;  /* focus fill/text colour paint shadow */
+static int s_panel_dy1 = -1;            /* slot 1's current glyph-lift shadow */
 
-/* (Re)compute the five slots from current label widths and apply them to the
- * already-created buttons. Called at build time and on idle <-> playing
- * transitions; gap stays a uniform 12 px and the row stays centered. */
+/* Dead controls must not be focusable stops. While idle, 上一曲/下一曲/停止
+ * have no target (they only toasted 未播放 or did nothing at all); hide them
+ * and take them out of the focus ring so A can never land on a no-op. 去选歌
+ * (slot 1) and 循环 (slot 4, persists the next session's repeat mode) stay
+ * live in every state. */
+static bool ui_panel_btn_visible(int i)
+{
+    if (player_state() != PLAYER_IDLE) {
+        return true;
+    }
+    return (i == 1 || i == 4);
+}
+
+/* Step to the nearest visible slot in `dir` (wrapping); with two visible
+ * buttons in idle this simply alternates them. `from` is unchanged only if
+ * every slot were hidden, which cannot happen (slot 1 is always visible). */
+static int ui_panel_step_visible(int from, int dir)
+{
+    for (int n = 0; n < PLAYER_PANEL_NBTN; n++) {
+        from = (from + dir + PLAYER_PANEL_NBTN) % PLAYER_PANEL_NBTN;
+        if (ui_panel_btn_visible(from)) {
+            return from;
+        }
+    }
+    return from;
+}
+
+/* The fallback media glyphs (⏮⏸⏭⏹, from lv_font_pause) have shorter boxes
+ * and different ofs_y than the CJK font, so their ink sits ~1 px lower in the
+ * same line box (both are drawn on the main font's 21 px baseline). Lift them
+ * one pixel so the icon reads centred in the focus fill. ▶ (paused) and the
+ * CJK labels (去选歌 / 循环模式) use the main font and need no correction. */
+#define UI_PANEL_GLYPH_LIFT  1
+/* Likewise, fallback glyph ink is drawn ~1 px left of the slot centre: they
+ * advance 15 px in a 16 px box with a left side-bearing. CJK glyphs already
+ * sit centred, so only the fallback icons get a one-px nudge (the fill stays
+ * on the exact slot centre). */
+#define UI_PANEL_GLYPH_DX    1
+
+static int ui_panel_btn_dx(int i)
+{
+    if (i == 4) {
+        return 0;                            /* repeat mode: CJK */
+    }
+    if (i == 1) {
+        /* ⏸ while playing is fallback; ▶ (paused) and 去选歌 (idle) are main */
+        return (player_state() == PLAYER_PLAYING) ? UI_PANEL_GLYPH_DX : 0;
+    }
+    return UI_PANEL_GLYPH_DX;                 /* ⏮ / ⏭ / ⏹ */
+}
+
+static int ui_panel_btn_dy(int i)
+{
+    if (i == 4) {
+        return 0;                            /* repeat mode: CJK */
+    }
+    if (i == 1) {
+        /* ⏸ while playing is fallback; ▶ (paused) and 去选歌 (idle) are main */
+        return (player_state() == PLAYER_PLAYING) ? -UI_PANEL_GLYPH_LIFT : 0;
+    }
+    return -UI_PANEL_GLYPH_LIFT;              /* ⏮ / ⏭ / ⏹ */
+}
+
+/* Fill geometry: CJK ink starts at label_y + (30 - 9) - 14 - (-1) = +8 and
+ * is 14 px tall, so its centre is label_y + 14.5 = 86.5 for the row at y=72.
+ * A 32 px fill at y=71 centres on that and still clears the volume row (ends
+ * y=70) and the hint row (starts y=104). */
+#define UI_PANEL_BG_PAD_X   4
+#define UI_PANEL_BG_Y       71
+#define UI_PANEL_BG_H       32
+
+/* (Re)compute the slots from the visible labels' current widths and apply
+ * them to the already-created buttons and their focus fills. Called at build
+ * time and on idle <-> playing transitions; gap stays a uniform 12 px and the
+ * visible row stays centered. */
 static void ui_panel_relayout(void)
 {
     const int gap = 12;
     int total = 0;
+    int visible = 0;
     for (int i = 0; i < PLAYER_PANEL_NBTN; i++) {
-        s_panel_slot_w[i] = ui_panel_btn_w(i);
+        const bool vis = ui_panel_btn_visible(i);
+        s_panel_slot_w[i] = vis ? ui_panel_btn_w(i) : 0;
         total += s_panel_slot_w[i];
+        if (vis) {
+            visible++;
+        }
     }
     /* Use the declared width: lv_obj_get_width() is still empty before the
      * first layout pass, which would push the row off the left edge. */
-    int x = (UI_PANEL_W - total - gap * (PLAYER_PANEL_NBTN - 1)) / 2;
+    int gaps = (visible > 0) ? gap * (visible - 1) : 0;
+    int x = (UI_PANEL_W - total - gaps) / 2;
     for (int i = 0; i < PLAYER_PANEL_NBTN; i++) {
+        const bool vis = ui_panel_btn_visible(i);
         if (s_ui.pl_panel_btn[i] != NULL) {
-            lv_obj_set_pos(s_ui.pl_panel_btn[i], x, 72);
-            lv_obj_set_size(s_ui.pl_panel_btn[i], s_panel_slot_w[i], LV_SIZE_CONTENT);
+            if (vis) {
+                lv_obj_clear_flag(s_ui.pl_panel_btn[i], LV_OBJ_FLAG_HIDDEN);
+                lv_obj_set_pos(s_ui.pl_panel_btn[i], x + ui_panel_btn_dx(i),
+                               72 + ui_panel_btn_dy(i));
+                lv_obj_set_size(s_ui.pl_panel_btn[i], s_panel_slot_w[i], LV_SIZE_CONTENT);
+            }
+            else {
+                lv_obj_add_flag(s_ui.pl_panel_btn[i], LV_OBJ_FLAG_HIDDEN);
+            }
         }
-        x += s_panel_slot_w[i] + gap;
+        if (s_panel_btn_bg[i] != NULL) {
+            if (vis) {
+                lv_obj_clear_flag(s_panel_btn_bg[i], LV_OBJ_FLAG_HIDDEN);
+                lv_obj_set_pos(s_panel_btn_bg[i], x - UI_PANEL_BG_PAD_X, UI_PANEL_BG_Y);
+                lv_obj_set_size(s_panel_btn_bg[i],
+                                s_panel_slot_w[i] + 2 * UI_PANEL_BG_PAD_X,
+                                UI_PANEL_BG_H);
+            }
+            else {
+                lv_obj_add_flag(s_panel_btn_bg[i], LV_OBJ_FLAG_HIDDEN);
+            }
+        }
+        if (vis) {
+            x += s_panel_slot_w[i] + gap;
+        }
     }
 }
 
@@ -353,7 +464,7 @@ void ui_player_build_panel(void)
     lv_label_set_text(s_ui.pl_panel_name, "");
     lv_label_set_long_mode(s_ui.pl_panel_name, LV_LABEL_LONG_MODE_CLIP);
     lv_obj_set_pos(s_ui.pl_panel_name, 10, 8);
-    lv_obj_set_size(s_ui.pl_panel_name, 190, LV_SIZE_CONTENT);
+    lv_obj_set_size(s_ui.pl_panel_name, UI_PANEL_NAME_W, LV_SIZE_CONTENT);
     lv_obj_set_style_text_font(s_ui.pl_panel_name, UI_FONT, 0);
     lv_obj_set_style_text_color(s_ui.pl_panel_name, lv_color_hex(UI_COLOR_TEXT), 0);
 
@@ -377,6 +488,18 @@ void ui_player_build_panel(void)
     lv_obj_set_style_text_font(s_ui.pl_panel_vol, UI_FONT, 0);
     lv_obj_set_style_text_color(s_ui.pl_panel_vol, lv_color_hex(UI_COLOR_TEXT_DIM), 0);
 
+    /* Focus fills first (one per button), then the labels on top so the text
+     * draws over its fill. Both arrays are positioned by ui_panel_relayout().
+     * Fill uses UI_COLOR_PANEL — the same token as list focus — so the panel
+     * reads with every other focus indicator in the UI. */
+    for (int i = 0; i < PLAYER_PANEL_NBTN; i++) {
+        lv_obj_t *bg = lv_obj_create(panel);
+        lv_obj_remove_style_all(bg);
+        lv_obj_set_style_bg_color(bg, lv_color_hex(UI_COLOR_PANEL), 0);
+        lv_obj_set_style_bg_opa(bg, LV_OPA_TRANSP, 0);
+        lv_obj_clear_flag(bg, LV_OBJ_FLAG_SCROLLABLE);
+        s_panel_btn_bg[i] = bg;
+    }
     /* Buttons are laid out by ui_panel_relayout() once they all exist. */
     for (int i = 0; i < PLAYER_PANEL_NBTN; i++) {
         lv_obj_t *btn = lv_label_create(panel);
@@ -386,6 +509,7 @@ void ui_player_build_panel(void)
         lv_obj_set_style_text_color(btn, lv_color_hex(UI_COLOR_TEXT_DIM), 0);
         s_ui.pl_panel_btn[i] = btn;
     }
+    s_panel_focus_painted = -1;   /* first refresh paints the initial focus */
     ui_panel_relayout();
 
     s_panel_open = false;
@@ -413,15 +537,8 @@ void ui_player_refresh_panel(void)
     }
     const player_state_t st = player_state();
 
-    static char s_panel_name_buf[MP3_NAME_LEN + 8];
-    if (st == PLAYER_IDLE) {
-        snprintf(s_panel_name_buf, sizeof(s_panel_name_buf), UI_STR_NOT_PLAYING);
-    }
-    else {
-        snprintf(s_panel_name_buf, sizeof(s_panel_name_buf), "%s",
-                 strip_ext(player_current_name()));
-    }
-    ui_theme_text_set(s_ui.pl_panel_name, s_panel_name_buf);
+    /* The track title is owned by ui_player_panel_marquee(), which runs every
+     * UI tick. Setting it here too would reset the scroll on each dirty frame. */
 
     static char s_panel_state_buf[16];
     snprintf(s_panel_state_buf, sizeof(s_panel_state_buf), "%s%s",
@@ -433,16 +550,53 @@ void ui_player_refresh_panel(void)
     ui_format_volume(s_panel_vol_buf, sizeof(s_panel_vol_buf), true);
     ui_theme_text_set(s_ui.pl_panel_vol, s_panel_vol_buf);
 
-    /* Idle switches slot 1 to 去选歌 (3 glyphs); playing/paused shows one glyph.
-     * Re-pack the row on that transition so the inter-button gaps stay even. */
-    if (ui_panel_btn_w(1) != s_panel_slot_w[1]) {
+    /* Idle switches slot 1 to 去选歌 (3 glyphs) and hides the three playback
+     * no-ops; playing/paused shows one glyph. Re-pack on either transition so
+     * the inter-button gaps stay even and hidden slots leave no gap. */
+    if (ui_panel_btn_w(1) != s_panel_slot_w[1] ||
+        ui_panel_btn_visible(0) != (s_panel_slot_w[0] != 0) ||
+        ui_panel_btn_dy(1) != s_panel_dy1) {
+        if (!ui_panel_btn_visible(s_panel_sel)) {
+            s_panel_sel = ui_panel_step_visible(s_panel_sel, 1);
+        }
+        s_panel_dy1 = ui_panel_btn_dy(1);
         ui_panel_relayout();
     }
     for (int i = 0; i < PLAYER_PANEL_NBTN; i++) {
         ui_theme_text_set(s_ui.pl_panel_btn[i], ui_panel_btn_text(i));
-        lv_obj_set_style_text_color(s_ui.pl_panel_btn[i],
-                                    lv_color_hex(i == s_panel_sel ? UI_COLOR_ACCENT : UI_COLOR_TEXT_DIM), 0);
     }
+    /* Focus is double-encoded: UI_COLOR_PANEL fill + accent text. The shadow
+     * keeps unchanged style setters off the shared SPI bus (see ui_list_row). */
+    if (s_panel_focus_painted != s_panel_sel) {
+        for (int i = 0; i < PLAYER_PANEL_NBTN; i++) {
+            const bool focused = (i == s_panel_sel);
+            lv_obj_set_style_bg_opa(s_panel_btn_bg[i],
+                                    focused ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+            lv_obj_set_style_text_color(s_ui.pl_panel_btn[i],
+                                        lv_color_hex(focused ? UI_COLOR_ACCENT
+                                                             : UI_COLOR_TEXT_DIM), 0);
+        }
+        s_panel_focus_painted = s_panel_sel;
+    }
+}
+
+/* Advance the panel's track-title marquee once per UI tick while the panel is
+ * open. A full repaint per frame would keep the SPI2 bus busy and starve the
+ * button poller, so this touches only pl_panel_name (same pattern as the
+ * player/ebook list marquees). Idle shows a static 未播放. */
+void ui_player_panel_marquee(void)
+{
+    if (s_ui.pl_panel == NULL || !s_panel_open) {
+        return;
+    }
+    if (player_state() == PLAYER_IDLE) {
+        ui_theme_text_set(s_ui.pl_panel_name, UI_STR_NOT_PLAYING);
+        return;
+    }
+    char buf[MQ_SRC_LEN];
+    ui_marquee_step(&s_panel_mq, buf, sizeof(buf), UI_PANEL_NAME_W,
+                    strip_ext(player_current_name()));
+    ui_theme_text_set(s_ui.pl_panel_name, buf);
 }
 
 /* A on the panel: run the selected control. */
@@ -886,11 +1040,11 @@ bool ui_player_panel_key(uint32_t key)
         return false;
     }
     if (key == LV_KEY_LEFT) {
-        s_panel_sel = (s_panel_sel + PLAYER_PANEL_NBTN - 1) % PLAYER_PANEL_NBTN;
+        s_panel_sel = ui_panel_step_visible(s_panel_sel, -1);
         ui_mark_dirty();          /* force the highlight repaint below */
     }
     else if (key == LV_KEY_RIGHT) {
-        s_panel_sel = (s_panel_sel + 1) % PLAYER_PANEL_NBTN;
+        s_panel_sel = ui_panel_step_visible(s_panel_sel, 1);
         ui_mark_dirty();
     }
     else if (key == LV_KEY_ENTER) {

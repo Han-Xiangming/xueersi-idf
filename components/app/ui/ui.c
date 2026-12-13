@@ -1036,6 +1036,10 @@ void ui_refresh(void)
      * full page). See ui_toast_refresh(). */
     ui_toast_refresh();
 
+    /* Panel title marquee: pinpoint label update, runs every tick while the
+     * floating panel is open (like the other marquees, no full repaint). */
+    ui_player_panel_marquee();
+
     if (ui_nav_in_menu()) {
         /* Menu is event-driven, but keep the battery gauge and the playback
          * panel live on every tick. */
