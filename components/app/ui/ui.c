@@ -20,6 +20,7 @@
 #include "sd.h"
 #include "ui.h"
 #include "ui_internal.h"
+#include "ui_launcher_icons.h"
 #include "ui_nav.h"
 #include "ui_strings.h"
 #include "ui_theme.h"
@@ -710,9 +711,9 @@ static void ui_build_page_content(lv_obj_t *page)
                                    UI_COLOR_TITLE, LV_TEXT_ALIGN_LEFT);
     /* Top-right status label. Secondary pages leave it empty; the Player page
      * fills it with the playback state (>> / || / --) in ui_refresh(). The
-     * top-right corner (x >= UI_BATTERY_ZONE_X) is claimed by the persistent
-     * battery gauge drawn above the page container, so the status text must
-     * end before it. */
+     * top-right corner is claimed by the persistent Bluetooth icon and
+     * battery gauge drawn above the page container, so the status text is
+     * capped at UI_STATUS_W to end before them. */
     s_ui.status = ui_theme_label(page, "", UI_TITLE_Y, UI_COLOR_TEXT_DIM,
                                  LV_TEXT_ALIGN_RIGHT);
     lv_obj_set_width(s_ui.status, UI_STATUS_W);
@@ -1010,6 +1011,43 @@ static void ui_refresh_battery(void)
     s_bat_paint_key = pct;
 }
 
+/* Paint shadow for the title-bar Bluetooth icon. Three states: 0 = master
+ * switch off (hidden), 1 = on but no A2DP link (searching glyph), 2 = on and
+ * connected (plain rune). LVGL invalidates on every src/flag setter, so skip
+ * unchanged ticks like the battery gauge (SPI2 is shared with SD/BT traffic).
+ * -1 = first pass, forcing the initial state to be applied. */
+static int8_t s_bt_icon_state = -1;
+
+/* Icon source per state; index by s_bt_icon_state (1/2). */
+static const void *const s_bt_icon_src[2] = {
+    &ui_icon_bt_status_search,
+    &ui_icon_bt_status,
+};
+
+/* Show the persistent Bluetooth icon while the master switch is on, using the
+ * searching variant until a sink connects. Called before every early return
+ * in ui_refresh() so it also tracks switch/link changes while on any page. */
+static void ui_refresh_bt_icon(void)
+{
+    if (!s_ui.bt_icon) {
+        return;
+    }
+    int8_t state = 0;
+    if (ui_bt_is_on()) {
+        state = bluetooth_audio_is_connected() ? 2 : 1;
+    }
+    if (state == s_bt_icon_state) {
+        return;                     /* unchanged: skip the invalidating setters */
+    }
+    if (state == 0) {
+        lv_obj_add_flag(s_ui.bt_icon, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_img_set_src(s_ui.bt_icon, s_bt_icon_src[state - 1]);
+        lv_obj_clear_flag(s_ui.bt_icon, LV_OBJ_FLAG_HIDDEN);
+    }
+    s_bt_icon_state = state;
+}
+
 
 void ui_refresh(void)
 {
@@ -1035,6 +1073,10 @@ void ui_refresh(void)
     /* Hint-row-only toast upkeep, including the menu (which never paints a
      * full page). See ui_toast_refresh(). */
     ui_toast_refresh();
+
+    /* BT icon is a persistent screen-level object: refresh it before any
+     * early return so it tracks the master switch on every page and menu. */
+    ui_refresh_bt_icon();
 
     /* Panel title marquee: pinpoint label update, runs every tick while the
      * floating panel is open (like the other marquees, no full repaint). */
@@ -1326,12 +1368,13 @@ void ui_create(lv_group_t *group)
      * Parented to the ACTIVE SCREEN (sibling of the s_ui.screen container)
      * so it is drawn after the whole page/menu subtree and stays on top
      * regardless of when pages are (re)built. Pages must keep their content
-     * clear of x >= 250 in the title row (status label is capped at width
-     * 238 for this reason). */
+     * clear of the title-row right zone: the status label stops at
+     * UI_PAGE_MARGIN + UI_STATUS_W, then the Bluetooth icon slot, then this
+     * gauge from x >= UI_BATTERY_ZONE_X. */
     const lv_color_t bat_color = lv_color_hex(0x00FFFF); /* cyan */
-    /* Right edge of the title row is reserved for the gauge: status labels
-     * cap at width 238 so they never reach x=250. Shared here so a screen
-     * width change only needs one edit. */
+    /* Right edge of the title row is reserved for the gauge and the BT
+     * status icon; status labels cap at UI_STATUS_W so they never reach
+     * either. Shared here so a screen width change only needs one edit. */
     const int base_x = 250;
     const int base_y = 2;                       /* top of the percent text */
     const int icon_h = 12;                      /* battery body height */
@@ -1379,6 +1422,24 @@ void ui_create(lv_group_t *group)
         lv_obj_clear_flag(seg, LV_OBJ_FLAG_SCROLLABLE);
         s_ui.bat_seg[i] = seg;
     }
+
+    /* Persistent Bluetooth status icon, in the slot between the page status
+     * text (ends at UI_PAGE_MARGIN + UI_STATUS_W) and the battery gauge.
+     * Same parent/layer as the gauge: drawn above every page and survives
+     * page rebuilds, so it is visible on the launcher too. Two status-bar-
+     * sized Lucide glyphs are used: plain rune when a sink is connected,
+     * rune + signal arcs while on but not connected. Recoloured with the
+     * title colour; hidden until the master switch is on (ui_refresh_bt_icon). */
+    s_ui.bt_icon = lv_img_create(lv_screen_active());
+    lv_img_set_src(s_ui.bt_icon, &ui_icon_bt_status_search);
+    lv_obj_set_size(s_ui.bt_icon, UI_BT_ICON_SIZE, UI_BT_ICON_SIZE);
+    lv_obj_set_pos(s_ui.bt_icon, UI_BT_ICON_X,
+                   base_y + text_h / 2 - UI_BT_ICON_SIZE / 2);
+    lv_obj_set_style_img_recolor_opa(s_ui.bt_icon, LV_OPA_COVER, 0);
+    lv_obj_set_style_img_recolor(s_ui.bt_icon,
+                                 ui_theme_color(UI_COLOR_TITLE), 0);
+    lv_obj_clear_flag(s_ui.bt_icon, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(s_ui.bt_icon, LV_OBJ_FLAG_HIDDEN);
 
     /* Floating playback control panel (MENU key): built once, hidden by
      * default; parented to the ACTIVE SCREEN like the battery gauge so it

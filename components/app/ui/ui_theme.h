@@ -45,8 +45,14 @@
 #define UI_TEXT_W           (UI_SCREEN_W - 16)  /* 304: page margin each side */
 #define UI_LIST_TEXT_W      (UI_SCREEN_W - 32)  /* 288: cursor column + margin */
 /* The persistent battery gauge owns the top-right corner from here on, so any
- * page status text must end before x = UI_BATTERY_ZONE_X. */
-#define UI_STATUS_W         238
+ * page status text must end before the reserved Bluetooth slot and battery
+ * zone. Status text is right-aligned inside a box starting at UI_PAGE_MARGIN,
+ * so its right edge is UI_PAGE_MARGIN + UI_STATUS_W (left of UI_BT_ICON_X). */
+#define UI_STATUS_W         210
+/* Persistent Bluetooth status icon: a fixed slot between the status text and
+ * the battery gauge, shown only while the BT master switch is on. */
+#define UI_BT_ICON_X        224
+#define UI_BT_ICON_SIZE     20
 #define UI_BATTERY_ZONE_X   250
 
 /* ---- Row geometry ---- */

@@ -120,6 +120,7 @@ typedef struct {
     lv_obj_t *bat_cap;   /* positive terminal cap */
     lv_obj_t *bat_seg[5]; /* 5 fill segments inside the battery icon */
     lv_obj_t *bat_text;  /* "100%" label next to the battery */
+    lv_obj_t *bt_icon;   /* persistent title-bar Bluetooth status icon */
 
     lv_obj_t *pl_panel;   /* floating playback control panel (MENU key) */
     lv_obj_t *pl_panel_name;
@@ -236,6 +237,8 @@ void ui_bt_action(void);
 void ui_bt_adjust(int step);
 void ui_bt_select(void);                 /* Select: re-scan */
 void ui_bt_reset_paint(void);
+/* True while the Bluetooth master switch is on (title-bar status icon). */
+bool ui_bt_is_on(void);
 
 /* ---- Page: launcher (home screen, replaces the old text menu) ---- */
 void ui_build_launcher(void);

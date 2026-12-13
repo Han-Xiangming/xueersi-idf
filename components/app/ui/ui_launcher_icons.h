@@ -18,5 +18,7 @@ extern const lv_image_dsc_t ui_icon_music;
 extern const lv_image_dsc_t ui_icon_ebook;
 extern const lv_image_dsc_t ui_icon_gear;
 extern const lv_image_dsc_t ui_icon_bt;
+extern const lv_image_dsc_t ui_icon_bt_status;
+extern const lv_image_dsc_t ui_icon_bt_status_search;
 
 #endif /* UI_LAUNCHER_ICONS_H */

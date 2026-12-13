@@ -46,6 +46,14 @@ static int  s_bt_sel;
  * device stays silent at boot (the stack is brought up lazily on page entry
  * when this is true). */
 static bool s_bt_on;
+
+/* User-facing "Bluetooth is on" state (the master switch). Exposed so the
+ * persistent title-bar status icon can follow it on every page. */
+bool ui_bt_is_on(void)
+{
+    return s_bt_on;
+}
+
 /* BT switch state changed during playback: the NVS commit is deferred until
  * playback stops, because a flash write stalls the PSRAM bus mid-stream. */
 static bool s_bt_save_pending;
