@@ -263,7 +263,7 @@ void ui_build_player(lv_obj_t *page)
                                      196, UI_TEXT_W, UI_COLOR_TEXT_DIM,
                                      LV_TEXT_ALIGN_CENTER);
     s_ui.pl_prog_time = ui_theme_label_at(page, "--:--/--:--",
-                                          UI_PAGE_MARGIN + PROG_NAME_W + 8,
+                                          UI_PAGE_MARGIN + PROG_NAME_W,
                                           196, PROG_TIME_W, UI_COLOR_TEXT_DIM,
                                           LV_TEXT_ALIGN_RIGHT);
     lv_obj_add_flag(s_ui.pl_prog_time, LV_OBJ_FLAG_HIDDEN);

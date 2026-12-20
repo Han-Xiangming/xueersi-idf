@@ -66,15 +66,17 @@ typedef enum {
 /* Player status row (y=196) geometry: the track-name marquee on the left,
  * the elapsed/duration readout right-aligned on the right.
  *
- * The time column is sized for the common "mm:ss/mm:ss" string: with the
- * lv_font_cn_16 advances (digits 141/16 -> 9 px after LVGL's whole-px step,
- * ':' 69/16 -> 4 px, '/' 100/16 -> 6 px) "12:34/56:78" needs 86 px, and 92 px
- * leaves a 6 px margin. A track longer than 99 minutes (three-digit minutes)
- * needs 104 px and would clip its leading digits on the left — accepted in
- * exchange for giving the song-name column the extra room. The name column
- * takes the rest of the 304 px line (204 px) plus an 8 px gutter. */
-#define PROG_TIME_W         92
-#define PROG_NAME_W         (UI_TEXT_W - PROG_TIME_W - 8)
+ * The time column is sized for the widest real string under the project
+ * assumption that no track exceeds 99 minutes: with the lv_font_cn_16
+ * advances (digits 141/16 -> 9 px after LVGL's whole-px step, ':' 69/16 ->
+ * 4 px, '/' 100/16 -> 6 px) "99:59/99:59" needs 86 px, so the 88 px column
+ * still leaves a 2 px margin and the right-aligned readout is never clipped.
+ * There is no explicit gutter: the name column runs to the time column's
+ * left edge (x=224), but the time text itself starts no earlier than x=226,
+ * so the two can never visually overlap. The name column takes the rest of
+ * the 304 px line (216 px). */
+#define PROG_TIME_W         88
+#define PROG_NAME_W         (UI_TEXT_W - PROG_TIME_W)
 /* Scratch size: a status-bar "source·track" string is two MP3_NAME_LEN names. */
 #define MQ_SRC_LEN          (MP3_NAME_LEN * 2 + 8)
 
