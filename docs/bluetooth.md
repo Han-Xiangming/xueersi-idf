@@ -76,7 +76,7 @@ bluetooth_audio_set_avrc_sync_vol_cb(cb);   /* 本机音量快照 → 出站镜�
 ```
 
 - **入站（TG）**：音量映射 0..127 → `hw_audio_set_avrc_volume()` 按满刻度查蓝牙路由 0.1dB 表（每步 ≈ 0.09dB，满量程 12dB），写蓝牙槽位并更新百分比视图；扬声器路由下只存槽位、不劫持输出也不回显。
-- **出站（CT）**：`bluetooth_audio_set_sink_volume(pct)` 把本机蓝牙音量按 `pct×127/100` 四舍五入后通过 `esp_avrc_ct_send_set_absolute_volume_cmd()` 推给 sink；CT 建链或 A2DP 连接时推当前快照，断链重置去重状态。sink 不支持绝对音量时只告警并以本机增益为准。`main.c` 注册 `*_set_avrc_sync_vol_cb()` + `hw_audio_set_bt_volume_change_cb()` 完成双向镜像，入站音量不再回传，避免环路。本地按键步进同为 1dB（见 `docs/audio.md` §2）。
+- **出站（CT）**：`bluetooth_audio_set_sink_volume(pct)` 把本机蓝牙音量按 `pct×127/100` 四舍五入后通过 `esp_avrc_ct_send_set_absolute_volume_cmd()` 推给 sink，带 200ms 节流；A2DP CONNECTED 只快照待推音量，等 AVRC CT 建链后延迟 500ms 再推，3s 内 CT 未出现则兜底丢弃，避免过早推送被引擎忽略；RSP 回读差异过大时告警。sink 不支持绝对音量时只告警并以本机增益为准。`main.c` 注册 `*_set_avrc_sync_vol_cb()` + `hw_audio_set_bt_volume_change_cb()` 完成双向镜像，入站音量不再回传，避免环路。本地按键步进同为 1dB（见 `docs/audio.md` §2）。
 - TG 初始化后必须调用 `esp_avrc_tg_set_psth_cmd_filter()` 声明支持的媒体键（PLAY/PAUSE/STOP/FORWARD/BACKWARD/FAST_FORWARD/REWIND）。Bluedroid 默认对所有 passthrough 回复 `NOT IMPLEMENTED`，不设置过滤器时 `ESP_AVRC_TG_PASSTHROUGH_CMD_EVT` 根本不会到达应用回调，表现为遥控器按键完全无反应。
 - main.c 回调：PLAY 仅当**已暂停**时恢复；PAUSE 仅当**播放中**时暂停；STOP 停止；NEXT/PREV 投递到队列，由 LVGL 任务调用 `player_next()/player_prev()` 切歌（空闲时忽略），避免在 BT 任务里直接改播放器索引状态。
 
@@ -95,5 +95,5 @@ ui.c：      蓝牙页刷新设备列表/配对状态/连接名；蓝牙页 BT �
 - 源角色一次只能连一台 sink。
 - 扫描为 GAP inquiry，范围/速度受蓝牙射频环境限制。
 - SBC 编码 CPU 开销随 44.1kHz 固定，重采样在内部完成。
-- SBC bitpool 上限 **33**（`BT_SBC_MAX_BITPOOL`，44.1kHz joint stereo ≈ 229 kbps）。已从最初的 64 逐级下调（64 → 53 → 45 → 33）以消除弱 sink 上的 L2CAP 拥塞与爆音；若对端 sink 表现良好且追求音质，可回调到 45/53 试。
+- SBC bitpool 上限 **33**（`BT_SBC_MAX_BITPOOL`，44.1kHz joint stereo ≈ 229 kbps）。已从最初的 64 逐级下调（64 → 53 → 45 → 33）以消除弱 sink 上的 L2CAP 拥塞与爆音；现在也可在设置里切到 45/53。另新增动态自愈兜底：`main.c` 的日志过滤钩子在捕获 `is_cong_cback_context` 时调用 `bluetooth_audio_note_congestion()`，累计 50 次且过 15s 冷却后由定时器上下文执行 SUSPEND→CHECK_SRC_RDY→ACK→START 重启 A2DP 流，避免日志回调里直接改协议状态。
 - 该上限现在可在**设置 → 音频 → 蓝牙音质**里切换（预设 稳定/33、均衡/45、高质/53，持久化到 NVS，下次蓝牙连接生效）。驱动层经 `bluetooth_audio_set_bitpool()` 改写 A2DP SEP 的 `max_bitpool`；UI 不在蓝牙页时只储值，进入蓝牙页拉起栈时才应用。

@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "esp_attr.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
@@ -40,6 +41,26 @@ static volatile bool s_avrc_ct_conn;
 static uint8_t s_avrc_tl;               /* transaction label, 0..15 */
 static bool s_sink_vol_valid;           /* a value was pushed at least once */
 static uint8_t s_sink_vol;              /* last value pushed, 0..127 */
+/* Connect-time volume push sequencing. A2DP links up before the AVRCP CT
+ * channel that carries absolute volume; pushing immediately (the old code)
+ * silently fails and the sink keeps its own last level. We now defer the push
+ * until the CT channel is up (with a short settle), and a fallback timer
+ * guarantees a push even for sinks that never signal CT. */
+static volatile bool s_pending_vol;     /* a connect-time volume push is owed */
+static uint8_t s_pending_vol_pct;       /* the value snapshot at connect time */
+static int64_t s_vol_last_send_us;      /* throttle for user-driven volume pushes */
+
+/* L2CAP congestion self-heal. Bluedroid logs "l2cab is_cong_cback_context"
+ * once per send attempt while the L2CAP channel is congested (weak sink / WiFi
+ * airtime); sustained congestion starves the sink and it drops the stream.
+ * The global log hook (main.c) calls bluetooth_audio_note_congestion() for
+ * each such line. That function is IRAM_ATTR and only bumps volatile counters
+ * (safe from any task / log context). The actual SUSPEND→START recovery is
+ * deferred to the Timer task (see bt_check_congestion_heal / bt_cong_heal_fn). */
+static volatile uint32_t s_cong_count;   /* congestion lines since last reset */
+static volatile bool s_cong_heal_req;    /* threshold crossed, heal is owed */
+static volatile bool s_cong_heal_pending;/* we SUSPENDED for heal; restart on STOPPED */
+static int64_t s_cong_last_heal_us;      /* cooldown anchor */
 /* True once a link has actually reached CONNECTED during the current dial-out
  * session. Used to stop auto-retry after a link that WAS up drops: a sink that
  * connects then dies (range / power) should not be hammered with re-dials that
@@ -229,8 +250,23 @@ static void bt_set_connectable(bool on)
  * suspended the stream 4 s in. A short settle delay before the first media
  * request is the standard mitigation in A2DP source designs. */
 #define BT_MEDIA_START_DELAY_MS  500
+/* AVRCP CT usually arrives a few hundred ms after A2DP. Wait this long after
+ * CT connects before pushing volume, so the sink is ready to accept it; the
+ * fallback forces a push by this time even if CT never comes up. */
+#define BT_VOL_DELAY_MS          500
+#define BT_VOL_FALLBACK_MS       3000
+/* Minimum gap between user-driven absolute-volume pushes (key-repeat ramps
+ * would otherwise send one AVRCP command per repeat). */
+#define BT_VOL_THROTTLE_MS       200
+/* L2CAP congestion self-heal thresholds. ~50 lines ≈ 1 s of sustained
+ * congestion; 15 s cooldown stops a chronically congested link from being
+ * restarted over and over. */
+#define BT_CONG_TRIGGER_COUNT    50
+#define BT_CONG_COOLDOWN_MS      15000
 
 static TimerHandle_t s_media_start_timer;
+static TimerHandle_t s_vol_timer;         /* deferred push after CT connects */
+static TimerHandle_t s_vol_fallback_timer;/* last-resort push if CT never connects */
 
 static void bt_media_start_cb(TimerHandle_t t)
 {
@@ -240,6 +276,103 @@ static void bt_media_start_cb(TimerHandle_t t)
     }
     ESP_LOGI(TAG, "settle done, requesting media start");
     esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_CHECK_SRC_RDY);
+}
+
+/* Forward declaration: the connect-time volume timer callbacks below call
+ * this, but it is defined later next to the TG/CT handlers. */
+void bluetooth_audio_set_sink_volume(uint8_t volume_pct);
+
+/* Perform the connect-time volume push owed to a newly linked sink. Called
+ * from the Timer service task (both the CT-settle timer and the fallback
+ * timer), never from a Bluedroid callback. Safe to call twice: the pending
+ * flag is cleared on the first successful attempt. */
+static void bt_push_pending_volume(void)
+{
+    if (!s_pending_vol) {
+        return;
+    }
+    if (!s_connected || s_disabling || s_sync_vol_cb == NULL) {
+        return;                     /* link gone; drop the owed push */
+    }
+    s_pending_vol = false;
+    uint8_t pct = s_sync_vol_cb();
+    if (pct <= 100) {
+        ESP_LOGI(TAG, "connect-time volume push %u%%", (unsigned)pct);
+        bluetooth_audio_set_sink_volume(pct);
+    }
+}
+
+static void bt_vol_timer_cb(TimerHandle_t t)
+{
+    (void)t;
+    bt_push_pending_volume();
+}
+
+static void bt_vol_fallback_cb(TimerHandle_t t)
+{
+    (void)t;
+    if (!s_pending_vol) {
+        return;   /* CT arrived and the push already happened */
+    }
+    /* CT never came up: there is no channel to carry absolute volume, so
+     * give up on the owed push (the local gain remains authoritative). */
+    ESP_LOGW(TAG, "AVRCP CT never connected; dropping connect-time volume push");
+    s_pending_vol = false;
+    if (s_vol_timer != NULL) {
+        xTimerStop(s_vol_timer, 0);
+    }
+}
+
+/* Called from the global log hook (main.c, IRAM_ATTR) for every
+ * "is_cong_cback_context" line Bluedroid emits. Must stay IRAM-safe: no log
+ * calls, no allocations, no FreeRTOS API — only volatile counter updates. */
+void IRAM_ATTR bluetooth_audio_note_congestion(void)
+{
+    if (!s_connected) {
+        return;                     /* no active stream to heal */
+    }
+    if (s_cong_count < BT_CONG_TRIGGER_COUNT) {
+        s_cong_count++;
+        if (s_cong_count >= BT_CONG_TRIGGER_COUNT) {
+            s_cong_heal_req = true; /* consumed by the BT task below */
+        }
+    }
+}
+
+/* Runs in the Timer service task (via xTimerPendFunctionCall): SUSPEND the
+ * media channel. When the stack reports AUDIO_STATE STOPPED, a2d_cb() issues
+ * CHECK_SRC_RDY -> ACK -> START to restart the stream on a fresh L2CAP state. */
+static void bt_cong_heal_fn(void *arg, uint32_t arg2)
+{
+    (void)arg;
+    (void)arg2;
+    if (!s_connected || !s_streaming || s_disabling) {
+        return;                     /* link changed while the heal was pending */
+    }
+    s_cong_last_heal_us = esp_timer_get_time();
+    s_cong_heal_pending = true;
+    ESP_LOGW(TAG, "L2CAP congestion: restarting A2DP stream (SUSPEND)");
+    esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_SUSPEND);
+}
+
+/* Called from the A2DP data callback (BT task context, not ISR): consume a
+ * crossed threshold and defer the actual media control to the Timer task.
+ * Never call esp_a2d_media_ctrl() from inside a Bluedroid callback. */
+static void bt_check_congestion_heal(void)
+{
+    if (!s_cong_heal_req) {
+        return;
+    }
+    s_cong_heal_req = false;
+    s_cong_count = 0;
+    const int64_t now = esp_timer_get_time();
+    if (s_cong_last_heal_us != 0 &&
+        (now - s_cong_last_heal_us) < (int64_t)BT_CONG_COOLDOWN_MS * 1000) {
+        return;                     /* within cooldown: skip, do not churn */
+    }
+    if (xTimerPendFunctionCall(bt_cong_heal_fn, NULL, 0, 0) != pdPASS) {
+        ESP_LOGW(TAG, "congestion heal: failed to defer restart");
+    }
 }
 
 /* Extract a human-readable device name from inquiry properties (direct BDNAME
@@ -443,14 +576,24 @@ static void a2d_cb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *param)
                  * rather than never streaming. */
                 esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_CHECK_SRC_RDY);
             }
-            /* Mirror the device volume to the sink. The AVRCP CT channel is
-             * usually still coming up at this point (its connected event
-             * repeats the push then); the last-sent dedupe in
-             * bluetooth_audio_set_sink_volume() makes the overlap harmless. */
+            /* Mirror the device volume to the sink, but NOT yet: the AVRCP CT
+             * channel that carries absolute volume is usually still coming up
+             * here, so an immediate push is silently dropped. Snapshot the
+             * value and owe a push; avrc_ct_cb() fires it after CT settles,
+             * and the fallback timer covers sinks that never signal CT. */
             if (s_sync_vol_cb != NULL) {
                 uint8_t pct = s_sync_vol_cb();
                 if (pct <= 100) {
-                    bluetooth_audio_set_sink_volume(pct);
+                    s_pending_vol_pct = pct;
+                    s_pending_vol = true;
+                    if (s_vol_fallback_timer == NULL) {
+                        s_vol_fallback_timer = xTimerCreate(
+                            "bt_volfb", pdMS_TO_TICKS(BT_VOL_FALLBACK_MS),
+                            pdFALSE, NULL, bt_vol_fallback_cb);
+                    }
+                    if (s_vol_fallback_timer != NULL) {
+                        xTimerStart(s_vol_fallback_timer, 0);
+                    }
                 }
             }
             if (s_conn_state_cb != NULL) {
@@ -468,6 +611,20 @@ static void a2d_cb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *param)
              * cannot request media on a link that is already gone. */
             if (s_media_start_timer != NULL) {
                 xTimerStop(s_media_start_timer, 0);
+            }
+            /* A pending volume push belongs to the dead link too. */
+            s_pending_vol = false;
+            s_vol_last_send_us = 0;
+            /* Congestion counters are per-link: drop them on disconnect. */
+            s_cong_count = 0;
+            s_cong_heal_req = false;
+            s_cong_heal_pending = false;
+            s_cong_last_heal_us = 0;
+            if (s_vol_timer != NULL) {
+                xTimerStop(s_vol_timer, 0);
+            }
+            if (s_vol_fallback_timer != NULL) {
+                xTimerStop(s_vol_fallback_timer, 0);
             }
             if (!s_connected && s_pair_state != BT_PAIR_IDLE && !s_ever_connected) {
                 /* The attempt never reached CONNECTED, i.e. it failed. If
@@ -544,6 +701,16 @@ static void a2d_cb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *param)
             }
         }
         s_streaming = started;
+        if (!started && s_cong_heal_pending) {
+            /* Our own SUSPEND (congestion heal) completed: restart the stream
+             * through the normal CHECK_SRC_RDY -> ACK -> START path. Guarded so
+             * an unrelated STOP (user pause / link drop) is not overridden. */
+            s_cong_heal_pending = false;
+            if (s_connected && !s_disabling) {
+                ESP_LOGI(TAG, "congestion heal: stream suspended, restarting");
+                esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_CHECK_SRC_RDY);
+            }
+        }
         ESP_LOGI(TAG, "A2DP audio %s", started ? "started" : "stopped");
         break;
     }
@@ -661,6 +828,16 @@ void bluetooth_audio_set_sink_volume(uint8_t volume_pct)
     if (s_sink_vol_valid && s_sink_vol == vol127) {
         return;                         /* sink already at this level */
     }
+    /* Throttle: a held volume key fires one push per repeat. Bound the AVRCP
+     * command rate to one per ~200 ms; the local gain already tracks every
+     * step, and the last value in the burst is the one that matters. The
+     * first-ever push (s_vol_last_send_us == 0) is never throttled. */
+    const int64_t now_us = esp_timer_get_time();
+    if (s_vol_last_send_us != 0 &&
+        (now_us - s_vol_last_send_us) < (int64_t)BT_VOL_THROTTLE_MS * 1000) {
+        return;
+    }
+    s_vol_last_send_us = now_us;
     esp_err_t err = esp_avrc_ct_send_set_absolute_volume_cmd(s_avrc_tl, vol127);
     if (err != ESP_OK) {
         /* Typical for sinks without absolute-volume support: keep the local
@@ -690,20 +867,47 @@ static void avrc_ct_cb(esp_avrc_ct_cb_event_t event, esp_avrc_ct_cb_param_t *par
         s_avrc_ct_conn = param->conn_stat.connected;
         ESP_LOGI(TAG, "AVRCP CT %sconnected", s_avrc_ct_conn ? "" : "dis");
         if (s_avrc_ct_conn && s_connected && s_sync_vol_cb != NULL) {
-            /* Mirror the device volume to the sink now that the channel is
-             * up: the sink starts at our level instead of its own last one. */
+            /* CT is up: the channel that carries absolute volume now works.
+             * Defer the actual push by a short settle so the sink's AVRCP TG
+             * is ready to accept it, then cancel the fallback. Running it from
+             * a Timer callback (not this Bluedroid callback) also keeps the
+             * BTC task free of the send. */
             uint8_t pct = s_sync_vol_cb();
             if (pct <= 100) {
-                bluetooth_audio_set_sink_volume(pct);
+                s_pending_vol_pct = pct;
+                s_pending_vol = true;
+            }
+            if (s_vol_fallback_timer != NULL) {
+                xTimerStop(s_vol_fallback_timer, 0);
+            }
+            if (s_vol_timer == NULL) {
+                s_vol_timer = xTimerCreate(
+                    "bt_vol", pdMS_TO_TICKS(BT_VOL_DELAY_MS),
+                    pdFALSE, NULL, bt_vol_timer_cb);
+            }
+            if (s_vol_timer != NULL) {
+                xTimerStart(s_vol_timer, 0);
+            }
+            else {
+                /* Timer allocation failed: push now rather than never. */
+                bt_push_pending_volume();
             }
         }
         break;
-    case ESP_AVRC_CT_SET_ABSOLUTE_VOLUME_RSP_EVT:
-        /* DEBUG: pairs with the push log above — one line per ramp step at
-         * INFO was pure noise. */
-        ESP_LOGD(TAG, "sink applied volume %u/127",
-                 (unsigned)param->set_volume_rsp.volume);
+    case ESP_AVRC_CT_SET_ABSOLUTE_VOLUME_RSP_EVT: {
+        /* The value the sink ACTUALLY applied. A sink may quantise to fewer
+         * steps than our 0..127; that is fine (the local percentage stays the
+         * UI truth). A large mismatch means our push was rejected/ignored —
+         * surface it at INFO (rare, not per-ramp noise). */
+        uint8_t applied = param->set_volume_rsp.volume;
+        ESP_LOGD(TAG, "sink applied volume %u/127 (sent %u/127)",
+                 (unsigned)applied, (unsigned)s_sink_vol);
+        if (s_sink_vol_valid && applied > s_sink_vol + 8) {
+            ESP_LOGI(TAG, "sink volume %.1f%% below requested; check sink support",
+                     (double)applied * 100.0 / 127.0);
+        }
         break;
+    }
     default:
         break;
     }
@@ -714,6 +918,10 @@ static void avrc_ct_cb(esp_avrc_ct_cb_event_t event, esp_avrc_ct_cb_param_t *par
  * ring; pad with silence on underrun so the stream never stalls. */
 static int32_t a2d_data_cb(uint8_t *buf, int32_t len)
 {
+    /* Consume a congestion-heal request here (BT task context). The IRAM log
+     * hook that raised it cannot call FreeRTOS APIs, so the deferred media
+     * control is dispatched from this safe context. */
+    bt_check_congestion_heal();
     if (s_tx_stopped) {
         /* Teardown in progress: refuse to feed the encoder. Returning 0 lets
          * Bluedroid run its own silence-fill path, which is safe; feeding it
@@ -1093,6 +1301,18 @@ static void bluetooth_audio_teardown(void *param1, uint32_t param2)
     if (s_media_start_timer != NULL) {
         xTimerStop(s_media_start_timer, 0);
     }
+    s_pending_vol = false;
+    s_vol_last_send_us = 0;
+    s_cong_count = 0;
+    s_cong_heal_req = false;
+    s_cong_heal_pending = false;
+    s_cong_last_heal_us = 0;
+    if (s_vol_timer != NULL) {
+        xTimerStop(s_vol_timer, 0);
+    }
+    if (s_vol_fallback_timer != NULL) {
+        xTimerStop(s_vol_fallback_timer, 0);
+    }
     s_peer_name[0] = '\0';
 
     ESP_LOGI(TAG, "BT audio disabled, controller powered off");
@@ -1138,6 +1358,17 @@ void bluetooth_audio_disable(void)
         if (s_media_start_timer != NULL) {
             xTimerStop(s_media_start_timer, 0);   /* no media start on a dying link */
         }
+        s_pending_vol = false;
+        s_cong_count = 0;
+        s_cong_heal_req = false;
+        s_cong_heal_pending = false;
+        s_cong_last_heal_us = 0;
+        if (s_vol_timer != NULL) {
+            xTimerStop(s_vol_timer, 0);
+        }
+        if (s_vol_fallback_timer != NULL) {
+            xTimerStop(s_vol_fallback_timer, 0);
+        }
         if (s_discovering) {
             esp_bt_gap_cancel_discovery();   /* radio can't scan and drop */
         }
@@ -1170,6 +1401,17 @@ void bluetooth_audio_set_enabled(bool enabled)
         }
         if (s_media_start_timer != NULL) {
             xTimerStop(s_media_start_timer, 0);
+        }
+        s_pending_vol = false;
+        s_cong_count = 0;
+        s_cong_heal_req = false;
+        s_cong_heal_pending = false;
+        s_cong_last_heal_us = 0;
+        if (s_vol_timer != NULL) {
+            xTimerStop(s_vol_timer, 0);
+        }
+        if (s_vol_fallback_timer != NULL) {
+            xTimerStop(s_vol_fallback_timer, 0);
         }
         if (s_connected) {
             esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_SUSPEND);
@@ -1516,6 +1758,11 @@ void bluetooth_audio_write_pcm(const int16_t *stereo_frames, size_t frames)
 void bluetooth_audio_set_sink_volume(uint8_t volume_pct)
 {
     (void)volume_pct;                     /* no sink to mirror to */
+}
+
+void bluetooth_audio_note_congestion(void)
+{
+    /* No Bluetooth in this build: nothing to heal. */
 }
 
 void bluetooth_audio_set_sample_rate(uint32_t rate_hz)

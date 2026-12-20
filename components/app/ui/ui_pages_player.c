@@ -88,21 +88,43 @@ static player_view_t s_pv = PV_SOURCE;
 static int      s_paint_src_sel = -1;
 static ui_marquee_t s_mp3_mq;
 static ui_marquee_t s_prog_mq;
-/* True once pl_prog has been switched to left-align for scrolling, so we don't
- * re-set the style every refresh. */
-static bool s_prog_align_left = false;
+/* Status-row layout. Idle shows ONE centered message across the whole
+ * 304 px line; playing splits the row into a left marquee column (the
+ * track name) and a right column (the elapsed/duration readout). The
+ * split is a one-off resize on the idle <-> playing transition, not a
+ * per-frame change, so it costs nothing while playback runs. */
+static bool s_prog_playing = false;
 static int s_paint_mp3_sel  = -1;
 static int s_paint_mp3_top  = -1;
-static void ui_pl_prog(const char *text, bool left)
+
+/* Switch the status row between the idle layout (one full-width centered
+ * message) and the playing layout (left name column + right time column). */
+static void ui_prog_layout(bool playing)
 {
-    if (s_prog_align_left != left) {
-        lv_obj_set_style_text_align(s_ui.pl_prog,
-            left ? LV_TEXT_ALIGN_LEFT : LV_TEXT_ALIGN_CENTER, 0);
-        s_prog_align_left = left;
+    if (!s_ui.pl_prog || !s_ui.pl_prog_time) {
+        return;                         /* page not built (yet) */
     }
-    if (!left) {
+    if (s_prog_playing == playing) {
+        return;
+    }
+    s_prog_playing = playing;
+    if (playing) {
+        lv_obj_set_width(s_ui.pl_prog, PROG_NAME_W);
+        lv_obj_set_style_text_align(s_ui.pl_prog, LV_TEXT_ALIGN_LEFT, 0);
+        lv_obj_clear_flag(s_ui.pl_prog_time, LV_OBJ_FLAG_HIDDEN);
+    }
+    else {
+        lv_obj_set_width(s_ui.pl_prog, UI_TEXT_W);
+        lv_obj_set_style_text_align(s_ui.pl_prog, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_add_flag(s_ui.pl_prog_time, LV_OBJ_FLAG_HIDDEN);
         s_prog_mq.scrolling = false;
     }
+}
+
+/* Idle/status message: one centered line across the whole status row. */
+static void ui_pl_prog(const char *text)
+{
+    ui_prog_layout(false);
     ui_theme_text_set(s_ui.pl_prog, text);
 }
 
@@ -227,7 +249,24 @@ void ui_build_player(lv_obj_t *page)
     /* 6 shared list rows: the source picker and the track list reuse them. */
     ui_list_create(&s_ui.pl_list, page, UI_LIST_ROWS, UI_LIST_FIRST_Y, UI_ROW_H_LIST);
 
-    s_ui.pl_prog = ui_theme_label(page, UI_STR_SEL_MUSIC, 196, UI_COLOR_TEXT_DIM, LV_TEXT_ALIGN_CENTER);
+    /* Status row (y=196): the track name on the left (marquee, may scroll)
+     * and the elapsed/duration readout right-aligned on the right. They are
+     * two separate objects, so a long name can never collide with the time.
+     *
+     * The row starts in the IDLE geometry — one full-width centered message
+     * and a hidden time column — because ui_prog_layout() only acts on a
+     * state CHANGE. Creating it in any other geometry would leave the first
+     * paint inconsistent with s_prog_playing (and with the page rebuild that
+     * recreated these objects). */
+    s_prog_playing = false;        /* the row starts in the idle geometry */
+    s_ui.pl_prog = ui_theme_label_at(page, UI_STR_SEL_MUSIC, UI_PAGE_MARGIN,
+                                     196, UI_TEXT_W, UI_COLOR_TEXT_DIM,
+                                     LV_TEXT_ALIGN_CENTER);
+    s_ui.pl_prog_time = ui_theme_label_at(page, "--:--/--:--",
+                                          UI_PAGE_MARGIN + PROG_NAME_W + 8,
+                                          196, PROG_TIME_W, UI_COLOR_TEXT_DIM,
+                                          LV_TEXT_ALIGN_RIGHT);
+    lv_obj_add_flag(s_ui.pl_prog_time, LV_OBJ_FLAG_HIDDEN);
     s_ui.hint = ui_theme_label(page, UI_STR_HINT_NAV, UI_LEGEND_Y, UI_COLOR_TEXT_DIM, LV_TEXT_ALIGN_CENTER);
 }
 
@@ -274,6 +313,20 @@ static lv_obj_t *s_panel_btn_bg[PLAYER_PANEL_NBTN];
  * unlike the old CLIP-only label. Driven by ui_player_panel_marquee() each UI
  * tick, the same way the player/ebook list marquees are. */
 static ui_marquee_t s_panel_mq;
+/* Progress paint shadow: the bar only needs a set when the permille actually
+ * moves (the panel marquee runs every tick). -1 forces the first paint. */
+static int s_panel_prog_painted = -1;
+/* Panel seek mode (Select toggles). `seek_pm` is the pending target permille
+ * accumulated locally across rapid ←→ presses: player_seek() posts to the
+ * decode task and applies at the next frame boundary, so reading back
+ * player_progress() immediately would still show the OLD position and lose
+ * every press but the last. `seek_dur` is the duration snapshot used to
+ * convert ±10 s into permille; `seek_gen` aborts the mode if the track
+ * changes underneath us (auto-advance / remote next). */
+static bool     s_panel_seek_mode;
+static uint16_t s_panel_seek_pm;
+static uint32_t s_panel_seek_dur;
+static uint32_t s_panel_seek_gen;
 
 static const char *const s_panel_labels[PLAYER_PANEL_NBTN] = {
     "⏮", "⏸", "⏭", "⏹", UI_STR_LOOP,
@@ -479,14 +532,38 @@ void ui_player_build_panel(void)
 
     /* Volume readout (left-aligned, below the track-name / state row). Kept in
      * its own line so the ↑↓ volume keys always have a visible value to move
-     * while the panel is open, whatever the playback state. */
+     * while the panel is open, whatever the playback state. The right half of
+     * this row is the elapsed/duration readout; the two labels share y=40 so
+     * neither steals a row from the five-button line below. */
     s_ui.pl_panel_vol = lv_label_create(panel);
     lv_label_set_text(s_ui.pl_panel_vol, "");
     lv_label_set_long_mode(s_ui.pl_panel_vol, LV_LABEL_LONG_MODE_CLIP);
     lv_obj_set_pos(s_ui.pl_panel_vol, 10, 40);
-    lv_obj_set_size(s_ui.pl_panel_vol, 276, LV_SIZE_CONTENT);
+    lv_obj_set_size(s_ui.pl_panel_vol, 120, LV_SIZE_CONTENT);
     lv_obj_set_style_text_font(s_ui.pl_panel_vol, UI_FONT, 0);
     lv_obj_set_style_text_color(s_ui.pl_panel_vol, lv_color_hex(UI_COLOR_TEXT_DIM), 0);
+
+    s_ui.pl_panel_prog = lv_label_create(panel);
+    lv_label_set_text(s_ui.pl_panel_prog, "--:--/--:--");
+    lv_label_set_long_mode(s_ui.pl_panel_prog, LV_LABEL_LONG_MODE_CLIP);
+    lv_obj_set_pos(s_ui.pl_panel_prog, 140, 40);
+    lv_obj_set_size(s_ui.pl_panel_prog, 146, LV_SIZE_CONTENT);
+    lv_obj_set_style_text_font(s_ui.pl_panel_prog, UI_FONT, 0);
+    lv_obj_set_style_text_color(s_ui.pl_panel_prog, lv_color_hex(UI_COLOR_TEXT_DIM), 0);
+    lv_obj_set_style_text_align(s_ui.pl_panel_prog, LV_TEXT_ALIGN_RIGHT, 0);
+
+    /* 4px progress bar between the volume row (ends ~y=61) and the button
+     * fills (start y=71). Same accent/line tokens as the generic theme bar,
+     * but panel-local geometry — ui_theme_bar() is hard-wired to the SD page. */
+    s_ui.pl_panel_bar = lv_bar_create(panel);
+    lv_obj_set_pos(s_ui.pl_panel_bar, 10, 63);
+    lv_obj_set_size(s_ui.pl_panel_bar, 276, 4);
+    lv_bar_set_range(s_ui.pl_panel_bar, 0, 1000);   /* player_progress permille */
+    lv_bar_set_value(s_ui.pl_panel_bar, 0, LV_ANIM_OFF);
+    lv_obj_set_style_radius(s_ui.pl_panel_bar, 2, 0);
+    lv_obj_set_style_bg_color(s_ui.pl_panel_bar, lv_color_hex(UI_COLOR_LINE), 0);
+    lv_obj_set_style_bg_color(s_ui.pl_panel_bar, lv_color_hex(UI_COLOR_ACCENT), LV_PART_INDICATOR);
+    lv_obj_set_style_radius(s_ui.pl_panel_bar, 2, LV_PART_INDICATOR);
 
     /* Focus fills first (one per button), then the labels on top so the text
      * draws over its fill. Both arrays are positioned by ui_panel_relayout().
@@ -514,18 +591,18 @@ void ui_player_build_panel(void)
 
     s_panel_open = false;
 
-    lv_obj_t *hint = lv_label_create(panel);
-    lv_label_set_text(hint, UI_STR_HINT_PANEL);
-    lv_label_set_long_mode(hint, LV_LABEL_LONG_MODE_CLIP);
-    lv_obj_set_pos(hint, 10, 104);
+    s_ui.pl_panel_hint = lv_label_create(panel);
+    lv_label_set_text(s_ui.pl_panel_hint, UI_STR_HINT_PANEL);
+    lv_label_set_long_mode(s_ui.pl_panel_hint, LV_LABEL_LONG_MODE_CLIP);
+    lv_obj_set_pos(s_ui.pl_panel_hint, 10, 104);
     /* Fixed height instead of LV_SIZE_CONTENT: the size would be computed
      * with the default (montserrat_10) font at creation time and the hint
      * text never changes, so CLIP would cut the 15px CJK glyphs top and
      * bottom. 30px = lv_font_cn_16 line height, keeps the whole row. */
-    lv_obj_set_size(hint, 276, 30);
-    lv_obj_set_style_text_font(hint, UI_FONT, 0);
-    lv_obj_set_style_text_color(hint, lv_color_hex(UI_COLOR_TEXT_DIM), 0);
-    lv_obj_set_style_text_align(hint, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_size(s_ui.pl_panel_hint, 276, 30);
+    lv_obj_set_style_text_font(s_ui.pl_panel_hint, UI_FONT, 0);
+    lv_obj_set_style_text_color(s_ui.pl_panel_hint, lv_color_hex(UI_COLOR_TEXT_DIM), 0);
+    lv_obj_set_style_text_align(s_ui.pl_panel_hint, LV_TEXT_ALIGN_CENTER, 0);
 }
 
 /* Repaint the panel's live content: track name + state symbol, the
@@ -580,6 +657,44 @@ void ui_player_refresh_panel(void)
     }
 }
 
+/* Enter/leave the panel's seek mode. The hint row is panel-local (not the
+ * global s_ui.hint toast row), so this text cannot be overwritten by a page
+ * repaint or a volume toast. */
+static void panel_seek_set(bool on)
+{
+    s_panel_seek_mode = on;
+    if (s_ui.pl_panel_hint != NULL) {
+        ui_theme_text_set(s_ui.pl_panel_hint,
+                          on ? UI_STR_HINT_PANEL_SEEK : UI_STR_HINT_PANEL);
+    }
+}
+
+/* One ←→ press in seek mode: nudge the pending target by ±10 s. With a known
+ * duration convert seconds to permille; otherwise use a coarse 5% step so
+ * the control still does something useful on files without a Xing frame
+ * count (player_progress reports duration 0 there). Always clamp 0..1000.
+ * The target is stored locally, NOT read back from player_progress(), because
+ * the posted seek only lands at the next decoded frame. */
+static void panel_seek_nudge(int dir)
+{
+    uint32_t step = 50;   /* 5% fallback when the duration is unknown */
+    if (s_panel_seek_dur > 0) {
+        step = (10000u + s_panel_seek_dur / 2) / s_panel_seek_dur;  /* 10 s */
+        if (step == 0) {
+            step = 1;
+        }
+    }
+    int target = (int)s_panel_seek_pm + dir * (int)step;
+    if (target < 0) {
+        target = 0;
+    }
+    else if (target > 1000) {
+        target = 1000;
+    }
+    s_panel_seek_pm = (uint16_t)target;
+    player_seek(s_panel_seek_pm);
+}
+
 /* Advance the panel's track-title marquee once per UI tick while the panel is
  * open. A full repaint per frame would keep the SPI2 bus busy and starve the
  * button poller, so this touches only pl_panel_name (same pattern as the
@@ -590,13 +705,63 @@ void ui_player_panel_marquee(void)
         return;
     }
     if (player_state() == PLAYER_IDLE) {
+        if (s_panel_seek_mode) {
+            panel_seek_set(false);   /* playback stopped: drop the pending seek */
+        }
         ui_theme_text_set(s_ui.pl_panel_name, UI_STR_NOT_PLAYING);
+        ui_theme_text_set(s_ui.pl_panel_prog, "--:--/--:--");
+        if (s_panel_prog_painted != 0) {
+            lv_bar_set_value(s_ui.pl_panel_bar, 0, LV_ANIM_OFF);
+            s_panel_prog_painted = 0;
+        }
         return;
+    }
+    /* A track switch (auto-advance / remote next / error advance) invalidates
+     * the pending target — the accumulated permille belonged to the old song. */
+    if (s_panel_seek_mode) {
+        uint32_t gen = 0;
+        player_song_snapshot(NULL, NULL, NULL, &gen);
+        if (gen != s_panel_seek_gen) {
+            panel_seek_set(false);
+        }
     }
     char buf[MQ_SRC_LEN];
     ui_marquee_step(&s_panel_mq, buf, sizeof(buf), UI_PANEL_NAME_W,
                     strip_ext(player_current_name()));
     ui_theme_text_set(s_ui.pl_panel_name, buf);
+
+    /* Playback progress, polled from the player's decoded-sample counters.
+     * Text is changed only when the second ticks over (ui_theme_text_set
+     * already skips identical strings); the bar is written only when the
+     * permille moves, so a paused/silent track keeps the SPI bus idle. */
+    uint16_t pm = 0;
+    uint32_t elapsed = 0;
+    uint32_t duration = 0;
+    player_progress(&pm, &elapsed, &duration);
+    if (s_panel_seek_mode) {
+        /* Show the pending target, not the decoded position: the posted seek
+         * has not landed yet, so the real position is still the old one. */
+        pm = s_panel_seek_pm;
+        elapsed = (duration > 0)
+                    ? (uint32_t)(((uint64_t)duration * pm) / 1000) : elapsed;
+    }
+    char prog[24];
+    if (duration > 0) {
+        snprintf(prog, sizeof(prog), "%u:%02u/%u:%02u",
+                 (unsigned)(elapsed / 60), (unsigned)(elapsed % 60),
+                 (unsigned)(duration / 60), (unsigned)(duration % 60));
+    }
+    else {
+        /* No Xing/Info frame count: the total is unknown, but the elapsed
+         * time and the (linear) position are still useful. */
+        snprintf(prog, sizeof(prog), "%u:%02u/--:--",
+                 (unsigned)(elapsed / 60), (unsigned)(elapsed % 60));
+    }
+    ui_theme_text_set(s_ui.pl_panel_prog, prog);
+    if ((int)pm != s_panel_prog_painted) {
+        lv_bar_set_value(s_ui.pl_panel_bar, pm, LV_ANIM_OFF);
+        s_panel_prog_painted = pm;
+    }
 }
 
 /* A on the panel: run the selected control. */
@@ -651,34 +816,55 @@ static void ui_panel_activate(void)
     }
     ui_mark_dirty();
 }
-/* Now-playing status-bar marquee: advanced every tick by the assembler. */
+/* Now-playing status row: "[source] track" marquee on the left, elapsed /
+ * duration right-aligned on the right. Driven every UI tick like the old
+ * marquee; ui_theme_text_set() skips identical text, so a paused track
+ * keeps the SPI bus idle. */
 void ui_player_prog_marquee(void)
 {
-    /* Driven every UI tick (even when the page is not dirty) so the
-     * now-playing line keeps scrolling without forcing a full-page repaint.
-     * A full repaint every frame would keep the main loop busy and starve
-     * the button poller, making the B key require a long press — the
-     * regression introduced with the status-bar marquee. Here we only touch
-     * pl_prog, so the rest of the page stays idle. */
     if (ui_nav_in_menu() || ui_nav_current() != UI_PAGE_PLAYER || !s_ui.pl_prog) {
         return;
     }
     if (player_state() == PLAYER_IDLE) {
         return;                         /* idle text is set by ui_paint */
     }
+    ui_prog_layout(true);
+
+    /* Left column: the source prefix plus the scrolling track name. The
+     * column is PROG_NAME_W wide, so the name gets whatever the prefix
+     * leaves over. The buffers are static: the lvgl task stack is only
+     * 10 KB and a MP3_NAME_LEN-sized local array there overflows it
+     * (see the note in player.h). */
+    static char prefix[MP3_NAME_LEN + 4];
+    static char track_buf[MQ_SRC_LEN];
+    static char prog[MQ_SRC_LEN + MP3_NAME_LEN + 4];
     const char *src = player_current_src_name();
-    char prefix[MP3_NAME_LEN + 4];
     snprintf(prefix, sizeof(prefix), "[%s] ", src);
-    int track_max = PROG_LINE_W - ui_text_px_width(prefix);
+    int track_max = PROG_NAME_W - ui_text_px_width(prefix);
     if (track_max < 8) {
         track_max = 8;                  /* guard a very long source name */
     }
     const char *track = strip_ext(player_current_name());
-    char track_buf[MQ_SRC_LEN];
     ui_marquee_step(&s_prog_mq, track_buf, sizeof(track_buf), track_max, track);
-    char prog[MQ_SRC_LEN + MP3_NAME_LEN + 4];
     snprintf(prog, sizeof(prog), "%s%s", prefix, track_buf);
-    ui_pl_prog(prog, s_prog_mq.scrolling);
+    ui_theme_text_set(s_ui.pl_prog, prog);
+
+    /* Right column: elapsed / duration. */
+    uint32_t elapsed = 0;
+    uint32_t duration = 0;
+    player_progress(NULL, &elapsed, &duration);
+    char tbuf[24];
+    if (duration > 0) {
+        snprintf(tbuf, sizeof(tbuf), "%u:%02u/%u:%02u",
+                 (unsigned)(elapsed / 60), (unsigned)(elapsed % 60),
+                 (unsigned)(duration / 60), (unsigned)(duration % 60));
+    }
+    else {
+        /* No Xing/Info frame count: the total is unknown. */
+        snprintf(tbuf, sizeof(tbuf), "%u:%02u/--:--",
+                 (unsigned)(elapsed / 60), (unsigned)(elapsed % 60));
+    }
+    ui_theme_text_set(s_ui.pl_prog_time, tbuf);
 }
 
 /* Selected track row marquee (long filename scrolls). */
@@ -729,8 +915,14 @@ void ui_refresh_player(void)
                 s_paint_mp3_top = top;
             }
             ui_theme_text_set(s_ui.status, "--");
-            ui_pl_prog(s_src_truncated ? "目录过多,仅显示前127个"
-                                       : UI_STR_SEL_MUSIC, false);
+            /* While a track is playing the now-playing marquee owns this row
+             * (left name + right time). The idle hint only applies when
+             * nothing is playing — otherwise the two writers would fight
+             * over the same row on every repaint. */
+            if (player_state() == PLAYER_IDLE) {
+                ui_pl_prog(s_src_truncated ? "目录过多,仅显示前127个"
+                                           : UI_STR_SEL_MUSIC);
+            }
             ui_set_hint(UI_STR_HINT_NAV);
             return;
         }
@@ -823,7 +1015,7 @@ void ui_refresh_player(void)
         ui_theme_text_set(s_ui.status, stbuf);
         if (st == PLAYER_IDLE) {
             if (player_scan_busy()) {
-                ui_pl_prog(UI_STR_LOADING, false);
+                ui_pl_prog(UI_STR_LOADING);
             }
             else {
                 /* A card larger than PLAYER_SCAN_MAX is silently clipped
@@ -832,7 +1024,7 @@ void ui_refresh_player(void)
                 if (player_scan_truncated()) {
                     char buf[40];
                     snprintf(buf, sizeof(buf), "仅前 %d 首(更多)", s_mp3_count);
-                    ui_pl_prog(buf, false);
+                    ui_pl_prog(buf);
                 } else {
                     const char *idle_msg = s_mp3_count
                                  ? (player_repeat_mode() == PLAYER_REPEAT_ONE
@@ -840,7 +1032,7 @@ void ui_refresh_player(void)
                                     : player_repeat_mode() == PLAYER_REPEAT_RANDOM
                                           ? "循环:随机" : "循环:列表")
                                  : "无MP3文件";
-                    ui_pl_prog(idle_msg, false);
+                    ui_pl_prog(idle_msg);
                 }
             }
         }
@@ -1017,6 +1209,9 @@ void ui_player_panel_close(void)
         return;
     }
     s_panel_open = false;
+    if (s_panel_seek_mode) {
+        panel_seek_set(false);   /* never leave a pending seek armed on close */
+    }
     lv_obj_add_flag(s_ui.pl_panel, LV_OBJ_FLAG_HIDDEN);
     ui_mark_dirty();
 }
@@ -1039,16 +1234,49 @@ bool ui_player_panel_key(uint32_t key)
     if (!s_panel_open) {
         return false;
     }
-    if (key == LV_KEY_LEFT) {
-        s_panel_sel = ui_panel_step_visible(s_panel_sel, -1);
-        ui_mark_dirty();          /* force the highlight repaint below */
-    }
-    else if (key == LV_KEY_RIGHT) {
-        s_panel_sel = ui_panel_step_visible(s_panel_sel, 1);
-        ui_mark_dirty();
+    if (key == LV_KEY_LEFT || key == LV_KEY_RIGHT) {
+        if (s_panel_seek_mode) {
+            /* Seek mode takes over ←→: no button focus movement here. */
+            panel_seek_nudge(key == LV_KEY_LEFT ? -1 : 1);
+            ui_mark_dirty();      /* repaint progress text + bar */
+        }
+        else {
+            s_panel_sel = ui_panel_step_visible(s_panel_sel,
+                                                key == LV_KEY_LEFT ? -1 : 1);
+            ui_mark_dirty();      /* force the highlight repaint below */
+        }
     }
     else if (key == LV_KEY_ENTER) {
-        ui_panel_activate();      /* marks dirty itself */
+        if (s_panel_seek_mode) {
+            /* A = done: the last posted seek stays, focus behaviour unchanged. */
+            panel_seek_set(false);
+            ui_mark_dirty();
+        }
+        else {
+            ui_panel_activate();  /* marks dirty itself */
+        }
+    }
+    else if (key == LV_KEY_HOME) {
+        /* Select toggles seek mode only with a track loaded. Entering snapshots
+         * the current position/duration and track generation so rapid presses
+         * accumulate from a single stable base. */
+        if (player_state() == PLAYER_IDLE) {
+            set_action(UI_STR_NOT_PLAYING);
+        }
+        else if (s_panel_seek_mode) {
+            panel_seek_set(false);
+            ui_mark_dirty();
+        }
+        else {
+            uint16_t pm = 0;
+            uint32_t dur = 0;
+            player_progress(&pm, NULL, &dur);
+            s_panel_seek_pm = pm;
+            s_panel_seek_dur = dur;
+            player_song_snapshot(NULL, NULL, NULL, &s_panel_seek_gen);
+            panel_seek_set(true);
+            ui_mark_dirty();
+        }
     }
     else if (key == LV_KEY_UP || key == LV_KEY_DOWN) {
         /* Volume up/down (dedicated to ↑↓ on the panel, whatever the playback

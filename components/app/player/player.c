@@ -142,6 +142,14 @@ static volatile player_repeat_t s_repeat = PLAYER_REPEAT_ALL;
 static char s_path[PLAYER_PATH_LEN];        /* full path: /sdcard/Music/<name> */
 static char s_name[MP3_NAME_LEN];
 static int s_index = -1;          /* list index of the loaded track (-1 = none) */
+/* Track identity snapshot for the UI. A basename is NOT an identity (two
+ * folders can hold the same title), so publish a hash of the full path plus
+ * a generation that bumps on every load — even a replay of the same path —
+ * so "stop then play the same song again" is still a visible change. All
+ * fields are written together by the decode task when it reloads s_path and
+ * only read by the UI task through player_song_snapshot(). */
+static volatile uint32_t s_song_path_hash;
+static volatile uint32_t s_song_generation;
 static int s_new_index = -1;       /* explicit list index of the pending play
                                    * request (-1 = derive from path at reload) */
 static volatile bool s_switch_soft;   /* natural-end auto-advance: the ring is
@@ -262,6 +270,28 @@ static int s_consumed;
 /* LAME/Xing gapless priming to drop at the head of the next decoded frames
  * (per-channel samples). See parse_gapless(). */
 static int s_gapless_skip;
+
+/* --- Seek / progress tracking -------------------------------------------
+ * Format lock: the audio chain is configured from the FIRST valid frame of a
+ * track only. A seek may land mid-frame and make the decoder report a bogus
+ * samprate/channels; reconfiguring from that is the classic "seek -> pitch
+ * change" failure. The lock is reset on a real track switch (open_track) but
+ * survives an in-track seek and a repeat-one rewind.
+ * Progress is counted in DECODED SAMPLES (not byte offset) so it stays correct
+ * for VBR; duration comes from the Xing/Info frame count (0 = unknown).
+ * All fields here are owned by the decode task; the volatile ones are also
+ * read by the UI task through player_progress()/player_seek(). */
+static volatile uint32_t s_locked_rate;    /* samprate of the first valid frame */
+static volatile int      s_locked_chans;   /* channels of the first valid frame */
+static volatile uint32_t s_played_samples; /* per-channel samples emitted this track */
+static volatile uint32_t s_total_frames;   /* Xing/Info frame count (0 = unknown) */
+static uint32_t s_gapless_end_skip;        /* LAME encoder padding, tail samples to drop */
+static uint32_t s_gapless_head_total;      /* initial head skip (for tail-limit math) */
+static uint8_t  s_xing_toc[100];           /* time% -> byte-fraction map for seeking */
+static long     s_data_offset;             /* byte offset of the first audio frame */
+static volatile bool     s_seek_req;       /* UI writes, decode task consumes */
+static volatile uint32_t s_seek_permille;  /* target position, 0..1000 */
+
 static int16_t s_pcm[MP3_PCM_MAX];
 EXT_RAM_BSS_ATTR static int16_t s_stereo[MP3_PCM_MAX];
 /* ID3v2 tag scratch: filled with ONE sequential fread at track open and
@@ -382,6 +412,19 @@ static bool s_req_cache;
  * Changes deeper than this are not caught by the cheap signature and rely on
  * an explicit player_rescan(); raise this only if your card nests deeper. */
 #define CACHE_SIG_DEPTH 2
+
+/* FNV-1a over a track's full path. Used ONLY as a cheap identity token for
+ * the UI (same basename in different folders must not look like one song);
+ * collisions are harmless because generation also changes on every load. */
+static uint32_t track_path_hash(const char *path)
+{
+    uint32_t h = 2166136261u;   /* FNV-1a 32-bit offset basis */
+    for (const char *p = path; *p != '\0'; p++) {
+        h ^= (uint8_t)*p;
+        h *= 16777619u;
+    }
+    return h;
+}
 
 /* Bounded-depth walk: fold (name + mtime) of every entry into an FNV-1a hash.
  * Recurses into subdirectories only while depth < CACHE_SIG_DEPTH, bounding the
@@ -1104,6 +1147,9 @@ static void parse_id3v2(void)
 static void parse_gapless(void)
 {
     s_gapless_skip = 0;
+    s_gapless_end_skip = 0;
+    s_total_frames = 0;
+    memset(s_xing_toc, 0, sizeof(s_xing_toc));
     long base = ftell(s_src.fp);
     if (base < 0) {
         return;
@@ -1134,11 +1180,32 @@ static void parse_gapless(void)
     }
     uint32_t flags = ((uint32_t)fl[0] << 24) | ((uint32_t)fl[1] << 16) |
                      ((uint32_t)fl[2] << 8) | (uint32_t)fl[3];
+    /* Xing/Info optional fields, in fixed order. We now actually READ the
+     * frame count and TOC instead of just skipping over them: the frame count
+     * gives an exact VBR duration and the TOC maps time% -> byte position for
+     * accurate seeking. Seek to each field explicitly rather than relying on
+     * the current FILE* position, which may not have advanced past a skipped
+     * field. `off` ends up at the LAME version string (read below). */
     long off = base + 4 + side + 8;
-    if (flags & 0x01) off += 4;   /* frame count */
-    if (flags & 0x02) off += 4;   /* byte count */
-    if (flags & 0x04) off += 100; /* TOC */
-    if (flags & 0x08) off += 4;   /* VBR quality */
+    long p = off;
+    if (flags & 0x01) {           /* frame count */
+        unsigned char fc[4];
+        if (fseek(s_src.fp, p, SEEK_SET) == 0 && fread(fc, 1, 4, s_src.fp) == 4) {
+            s_total_frames = ((uint32_t)fc[0] << 24) | ((uint32_t)fc[1] << 16) |
+                             ((uint32_t)fc[2] << 8) | (uint32_t)fc[3];
+        }
+        p += 4;
+    }
+    if (flags & 0x02) p += 4;     /* byte count */
+    if (flags & 0x04) {           /* TOC: 100 bytes, time% -> byte fraction /256 */
+        if (fseek(s_src.fp, p, SEEK_SET) == 0 &&
+            fread(s_xing_toc, 1, sizeof(s_xing_toc), s_src.fp) != sizeof(s_xing_toc)) {
+            memset(s_xing_toc, 0, sizeof(s_xing_toc));
+        }
+        p += 100;
+    }
+    if (flags & 0x08) p += 4;     /* VBR quality */
+    off = p;
 
     /* 9-byte encoder version ("LAME3.99r" here); the delay fields exist
      * only when that starts with "LAME" (or "Lavf"/"Lavc"). */
@@ -1160,13 +1227,20 @@ static void parse_gapless(void)
     }
     uint32_t v = ((uint32_t)d[0] << 16) | ((uint32_t)d[1] << 8) | d[2];
     int start_pad = (int)(v >> 12);
+    int end_pad = (int)(v & 0xFFF);   /* LAME encoder padding at the tail */
     if (start_pad > LAME_MAX_START_PAD) {
-        ESP_LOGW(TAG, "implausible LAME start_pad %d, ignoring", start_pad);
+        ESP_LOGW(TAG, "implausible LAME delay field %06x, ignoring gapless", v);
     }
     else {
         s_gapless_skip = start_pad + LAME_DECODER_DELAY_SAMPLES;
-        ESP_LOGI(TAG, "gapless: LAME start_pad=%d, skip=%d samples (%.1f ms)",
-                 start_pad, s_gapless_skip,
+        s_gapless_head_total = (uint32_t)s_gapless_skip;
+        /* The LAME delay field packs two 12-bit values: high = encoder delay
+         * (priming at head), low = encoder padding (samples appended at tail).
+         * Tail trimming (P2-a) uses end_pad; we only trust it when the whole
+         * field passed the plausibility check above. */
+        s_gapless_end_skip = (uint32_t)end_pad;
+        ESP_LOGI(TAG, "gapless: LAME start_pad=%d end_pad=%d, head skip=%d samples (%.1f ms)",
+                 start_pad, end_pad, s_gapless_skip,
                  (double)s_gapless_skip * 1000.0 / 44100.0);
     }
     fseek(s_src.fp, base, SEEK_SET);   /* decoder must see the 1st frame */
@@ -1210,8 +1284,21 @@ static bool open_track(void)
         return false;
     }
     parse_id3v2();   /* skip the tag past the decoder + pick up ReplayGain */
-    parse_gapless(); /* LAME priming samples to trim at the head */
+    /* First audio frame starts here (after ID3v2). Seek maps a permille onto
+     * bytes relative to this offset, never to the ID3 tag. */
+    {
+        long pos = ftell(s_src.fp);
+        s_data_offset = (pos > 0) ? pos : 0;
+    }
+    parse_gapless(); /* LAME priming + Xing frame count/TOC (exact duration/seek) */
     clearerr(s_src.fp);      /* drop any stale error/EOF flag from a prior file */
+    /* New track: reset progress and release the format lock so the first
+     * decoded frame of THIS track reconfigures the audio chain. In-track seek
+     * and repeat-one rewind deliberately do NOT touch these (see below). */
+    s_played_samples = 0;
+    s_locked_rate = 0;
+    s_locked_chans = 0;
+    s_seek_req = false;
     s_bytes_left = 0;
     s_consumed = 0;
     s_at_eof = false;        /* fresh track: not at end yet */
@@ -1280,10 +1367,128 @@ static bool rewind_track(void)
     s_pcm_stalls = 0;        /* fresh pass: restart pipeline-stall watchdog */
     s_no_prog = 0;           /* fresh pass: restart no-progress watchdog */
     s_dbg_frames = 0;
+    s_played_samples = 0;    /* progress restarts for the new pass */
+    /* Format lock is INTENTIONALLY kept: it is the same file, so the audio
+     * chain must not be reconfigured on replay. rate_set in decode_loop also
+     * stays true on the repeat-one path. */
+    s_seek_req = false;
     clearerr(s_src.fp);      /* drop any stale error/EOF flag before replay */
     parse_id3v2();           /* re-skip the tag + pick up ReplayGain again */
     parse_gapless();         /* re-read LAME priming for this pass */
     hw_audio_set_player_active(true); /* re-arm the pipeline */
+    return true;
+}
+
+/* Seek within the CURRENT track to `permille` (0..1000) of playback time.
+ * This is a mid-track jump, NOT a track switch: it keeps the format lock and
+ * reuses the open file, so it must not reconfigure the audio chain or reload
+ * the decoder's rate. Returns false if the source cannot be repositioned.
+ *
+ * Byte target: the Xing TOC maps time% to a byte fraction of the audio data
+ * (0..255 / 256), which stays accurate for VBR where byte position and time
+ * diverge. Without a TOC we fall back to a linear byte fraction — acceptable
+ * for CBR, approximate for untagged VBR (documented, not silent).
+ *
+ * The decoder is rebuilt like rewind_track(): helix keeps bit-reservoir / VBR
+ * / resync state that would mis-decode the first frames at a new position.
+ * The format lock is deliberately NOT released — the first frame after a seek
+ * may be a false sync header and must not be allowed to change pitch. */
+static bool seek_to_permille(uint32_t permille)
+{
+    if (s_src.fp == NULL || s_dec == NULL) {
+        return false;
+    }
+    if (permille > 1000) {
+        permille = 1000;
+    }
+
+    /* Total audio bytes = file size - offset of the first audio frame. */
+    long cur = ftell(s_src.fp);
+    if (cur < 0 || fseek(s_src.fp, 0, SEEK_END) != 0) {
+        return false;
+    }
+    long fsz = ftell(s_src.fp);
+    if (fsz < 0) {
+        fseek(s_src.fp, cur, SEEK_SET);
+        return false;
+    }
+    long audio_len = fsz - s_data_offset;
+    if (audio_len < 2) {
+        audio_len = 0;
+    }
+    long target;
+    if (s_xing_toc[0] != 0 || s_xing_toc[99] != 0) {
+        /* TOC present: interpolate between the two neighbouring 1% entries.
+         * Index = permille/10 (0..100); clamp the upper end. */
+        uint32_t idx = permille / 10;
+        if (idx > 99) {
+            idx = 99;
+        }
+        uint32_t lo = s_xing_toc[idx];
+        uint32_t hi = s_xing_toc[(idx < 99) ? (idx + 1) : 99];
+        uint32_t frac = permille % 10;               /* 0..9 within this 1% slot */
+        uint32_t byte256 = lo + (((hi - lo) * frac) / 10);
+        if (byte256 > 256) {
+            byte256 = 256;
+        }
+        target = s_data_offset + (long)(((uint64_t)audio_len * byte256) / 256);
+    }
+    else {
+        target = s_data_offset + (long)(((uint64_t)audio_len * permille) / 1000);
+    }
+    if (target < s_data_offset) {
+        target = s_data_offset;
+    }
+    if (target > fsz - 1) {
+        target = fsz - 1;
+    }
+    if (fseek(s_src.fp, target, SEEK_SET) != 0) {
+        fseek(s_src.fp, cur, SEEK_SET);
+        return false;
+    }
+
+    /* Rebuild the decoder to drop bit-reservoir / VBR / resync state from the
+     * old position — exactly the reason repeat-one rewind does the same. */
+    MP3FreeDecoder(s_dec);
+    s_dec = MP3InitDecoder();
+    if (s_dec == NULL) {
+        ESP_LOGE(TAG, "MP3InitDecoder failed on seek");
+        return false;
+    }
+    s_bytes_left = 0;
+    s_consumed = 0;
+    s_at_eof = false;
+    s_at_eof_logged = false;
+    s_no_sync_refills = 0;
+    s_track_errs = 0;
+    s_pcm_stalls = 0;
+    s_no_prog = 0;
+    s_read_retries = 0;
+    s_dbg_frames = 0;
+    clearerr(s_src.fp);
+    /* Do NOT re-parse ID3v2 / gapless: we are mid-file, the head priming was
+     * already consumed before the seek, and re-applying it would cut real
+     * audio. Do NOT reset s_locked_* — the format is a per-track constant. */
+
+    /* Progress jumps to the requested position immediately. When a frame
+     * count is known we can express it exactly; otherwise mark it unknown by
+     * leaving s_total_frames == 0 (player_progress reports duration 0). */
+    if (s_total_frames > 0) {
+        s_played_samples = (uint32_t)(((uint64_t)s_total_frames * 1152 * permille) / 1000);
+    }
+    else {
+        s_played_samples = 0;
+    }
+
+    /* Drop any decoded PCM still queued from before the jump so old audio
+     * does not bleed into the new position (speaker: drain + re-arm; BT:
+     * flush the ring). Soft flush — no forced silence gap on a seek. */
+    hw_audio_pipeline_flush();
+    hw_audio_set_player_active(true);
+    ESP_LOGI(TAG, "seek %u/1000 -> byte %ld/%ld (%s, %u frames)",
+             (unsigned)permille, target, fsz,
+             (s_xing_toc[0] != 0 || s_xing_toc[99] != 0) ? "toc" : "linear",
+             (unsigned)s_total_frames);
     return true;
 }
 
@@ -1335,6 +1540,39 @@ static int64_t  s_tm_last_log_us;
  * (the "OVER" suffix) within one interval. */
 #define TIMING_LOG_INTERVAL_US  (30 * 1000 * 1000)
 
+
+/* Gapless tail trimming. FFmpeg's end formula for a LAME-tagged MP3 is
+ *   end = total_samples - encoder_padding + decoder_delay
+ * with start = encoder_delay + decoder_delay. The decoder delay (529) appears
+ * at both ends and cancels in the net output length, so the number of samples
+ * that should be EMITTED is:
+ *   total_samples - head_total + 529 - end_pad
+ * where head_total = start_pad + 529 (what we already trimmed at the head).
+ * `s_played_samples` counts emitted samples, so this helper returns how many
+ * more frames (per-channel) may still be written before hitting tail padding.
+ * With no Xing frame count we cannot compute the total, so no tail trim is
+ * done (honest degradation; the head trim still applies). */
+static size_t gapless_tail_allowance(size_t want_frames)
+{
+    if (s_total_frames == 0) {
+        return want_frames;   /* no frame count: cannot locate the tail */
+    }
+    const uint64_t total = (uint64_t)s_total_frames * 1152;
+    int64_t limit = (int64_t)total - (int64_t)s_gapless_head_total
+                    + LAME_DECODER_DELAY_SAMPLES - (int64_t)s_gapless_end_skip;
+    if (limit < 0) {
+        limit = 0;
+    }
+    uint64_t played = s_played_samples;
+    if (played >= (uint64_t)limit) {
+        return 0;   /* all remaining samples are tail padding */
+    }
+    uint64_t remain = (uint64_t)limit - played;
+    if (want_frames > remain) {
+        return (size_t)remain;
+    }
+    return want_frames;
+}
 
 /* Decode a single frame and stream it. Returns false on EOF/error. */
 static bool decode_frame(bool *rate_set)
@@ -1487,13 +1725,45 @@ static bool decode_frame(bool *rate_set)
     else {
         s_no_prog = 0;
     }
-    if (!*rate_set && info.samprate > 0) {
+    /* Format lock (完整 seek 契约): the audio chain is configured ONCE from
+     * the first plausible frame of a track and never re-probed. A seek can land
+     * mid-frame; if the bytes happen to look like a sync word the decoder may
+     * report a bogus samprate/channels. Reconfiguring from that was the classic
+     * "seek -> pitch change" failure. Every later frame (including the first
+     * after a seek) is checked against the lock and ignored if it disagrees. */
+    int play_chans;
+    if (!*rate_set) {
+        static const int valid_rates[] = {
+            8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000
+        };
+        bool rate_ok = false;
+        for (size_t k = 0; k < sizeof(valid_rates) / sizeof(valid_rates[0]); k++) {
+            if (info.samprate == valid_rates[k]) { rate_ok = true; break; }
+        }
+        if (!rate_ok || (info.nChans != 1 && info.nChans != 2)) {
+            ESP_LOGD(TAG, "implausible first-frame format %u Hz/%d ch, skipping",
+                     (unsigned)info.samprate, info.nChans);
+            return true;   /* not a trustworthy first frame; keep looking */
+        }
         hw_audio_set_sample_rate((uint32_t)info.samprate);
         *rate_set = true;
+        s_locked_rate = (uint32_t)info.samprate;
+        s_locked_chans = info.nChans;
         s_dbg_rate = (uint32_t)info.samprate;
-        ESP_LOGI(TAG, "first frame: %u Hz, %d ch, %d kbps, %d samples/frame",
+        play_chans = info.nChans;
+        ESP_LOGI(TAG, "first frame: %u Hz, %d ch, %d kbps, %d samples/frame (locked)",
                  (unsigned)info.samprate, info.nChans, info.bitrate,
                  info.outputSamps);
+    }
+    else {
+        if ((uint32_t)info.samprate != s_locked_rate ||
+            info.nChans != s_locked_chans) {
+            ESP_LOGD(TAG, "frame %u Hz/%d ch disagrees with lock %u/%d, ignoring",
+                     (unsigned)info.samprate, info.nChans,
+                     (unsigned)s_locked_rate, s_locked_chans);
+            return true;   /* do not reconfigure the audio chain from a stray frame */
+        }
+        play_chans = s_locked_chans;
     }
 
     s_dbg_frames++;
@@ -1515,7 +1785,8 @@ static bool decode_frame(bool *rate_set)
     }
 
     audio_write_result_t wr;
-    if (info.nChans >= 2) {
+    size_t frames_played = 0;   /* per-channel frames actually written -> progress */
+    if (play_chans >= 2) {
         /* Stereo / multichannel: outputSamps is the total sample count, so the
          * number of stereo frames to write is outputSamps / 2. Bound it like
          * the mono branch: a malformed frame must never let the DSP/ring read
@@ -1533,21 +1804,33 @@ static bool decode_frame(bool *rate_set)
             wr = AUDIO_WRITE_OK;   /* whole frame was priming */
         }
         else {
-            wr = hw_audio_write_pcm(s_pcm + drop * 2, frames - drop);
+            /* Trim the LAME tail padding: only emit the frames still inside
+             * the gapless output window. */
+            const size_t n = gapless_tail_allowance(frames - drop);
+            if (n == 0) {
+                wr = AUDIO_WRITE_OK;   /* all remaining frames are tail padding */
+            }
+            else {
+                wr = hw_audio_write_pcm(s_pcm + drop * 2, n);
+                frames_played = n;
+            }
         }
     }
-    else if (info.nChans == 1) {
+    else if (play_chans == 1) {
         /* Genuine mono output from the decoder: upmix to stereo by duplicating
          * each sample into L and R. Bound the loop to the stereo buffer so a
          * mislabeled frame can never overflow s_stereo (MP3_PCM_MAX / 2 frames). */
         const int frames = (info.outputSamps < MP3_PCM_MAX / 2)
                                ? info.outputSamps : (MP3_PCM_MAX / 2);
-        for (int i = skip; i < frames; i++) {
+        const size_t n = gapless_tail_allowance((size_t)(frames - skip));
+        const int end = (skip + (int)n > frames) ? frames : (skip + (int)n);
+        for (int i = skip; i < end; i++) {
             s_stereo[2 * (i - skip)] = s_pcm[i];
             s_stereo[2 * (i - skip) + 1] = s_pcm[i];
         }
-        wr = (skip >= frames) ? AUDIO_WRITE_OK
-                              : hw_audio_write_pcm(s_stereo, (size_t)(frames - skip));
+        wr = (n == 0) ? AUDIO_WRITE_OK
+                      : hw_audio_write_pcm(s_stereo, n);
+        frames_played = n;
     }
     else {
         /* nChans == 0 (a malformed first frame some decoders report): there is
@@ -1574,10 +1857,17 @@ static bool decode_frame(bool *rate_set)
          * consecutive-stall streak — a brief decode/SD hiccup is not evidence
          * the DMA is wedged. */
         s_pcm_stalls = 0;
-        if (wr == AUDIO_WRITE_OK && s_last_err != PLAYER_ERR_NONE) {
-            /* First real audio progress of the new track: clear any sticky
-             * error from a previously failed track/play request. */
-            player_report_error(PLAYER_ERR_NONE);
+        if (wr == AUDIO_WRITE_OK) {
+            /* Progress in decoded per-channel samples (accurate for VBR).
+             * Only count frames actually handed to the output; priming-trimmed
+             * frames (frames_played==0) and abandoned/stalled writes do not
+             * advance the position. */
+            s_played_samples += frames_played;
+            if (s_last_err != PLAYER_ERR_NONE) {
+                /* First real audio progress of the new track: clear any sticky
+                 * error from a previously failed track/play request. */
+                player_report_error(PLAYER_ERR_NONE);
+            }
         }
     }
 
@@ -1686,6 +1976,13 @@ static void decode_loop(void)
                 }
             }
             s_new_index = -1;
+            /* Publish the new identity AFTER path/name/index are settled but
+             * BEFORE open_track() can fail/auto-advance: the UI must see the
+             * track it is about to play even when the open fails instantly.
+             * Generation bumps even on a replay of the same path so a
+             * stop/restart is not mistaken for "still the same track". */
+            s_song_path_hash = track_path_hash(s_path);
+            s_song_generation++;
             ESP_LOGI(TAG, "[MODE] play req: '%s' (idx=%d, repeat=%d)",
                      s_name, s_index, (int)s_repeat);
             /* A pending user stop must survive: player_stop() clears
@@ -1793,6 +2090,19 @@ static void decode_loop(void)
                         break;   /* stop or track switch: end this track */
                     }
                     continue;
+                }
+                /* In-track seek (from player_seek, UI task). Consume at the
+                 * frame boundary: repositioning mid-decode would be unsafe.
+                 * The format lock is preserved by seek_to_permille(), so the
+                 * next decoded frame cannot change pitch. Stop/switch wins if
+                 * it arrived first (checked at the loop top and pause block). */
+                if (s_seek_req) {
+                    uint32_t target = s_seek_permille;
+                    s_seek_req = false;
+                    if (!seek_to_permille(target)) {
+                        ESP_LOGE(TAG, "seek %u/1000 failed", (unsigned)target);
+                    }
+                    continue;   /* next iteration decodes from the new position */
                 }
                 if (!decode_frame(&rate_set)) {
                     break;
@@ -2509,6 +2819,78 @@ void player_repeat_toggle(void)
 const char *player_current_name(void)
 {
     return s_name;
+}
+
+void player_song_snapshot(const char **name, uint32_t *path_hash,
+                          int *index, uint32_t *generation)
+{
+    /* A multi-word cross-task view can never be perfectly atomic. Read the
+     * generation FIRST and LAST: if it changed mid-read, the decode task
+     * published a new song, so re-read once and return that consistent-ish
+     * snapshot. The UI polls every frame, so a second race is harmless. */
+    for (int attempt = 0; attempt < 2; attempt++) {
+        uint32_t g0 = s_song_generation;
+        if (name != NULL)        *name       = s_name;
+        if (path_hash != NULL)   *path_hash  = s_song_path_hash;
+        if (index != NULL)       *index      = s_index;
+        if (generation != NULL)  *generation = g0;
+        if (g0 == s_song_generation) {
+            break;
+        }
+    }
+}
+
+void player_seek(uint16_t permille)
+{
+    /* Seek only makes sense with a track loaded and the decoder task alive.
+     * UI task writes the two volatile fields (single-word stores, atomic on
+     * Xtensa) then notifies — same handshake as player_play(). The decode
+     * task consumes the request at the next frame boundary. No stop/switch
+     * flag is set: a seek stays inside the current track and keeps its format
+     * lock, so pitch never changes across the jump. */
+    if (s_state != PLAYER_PLAYING && s_state != PLAYER_PAUSED) {
+        return;
+    }
+    if (!s_in_decode_loop) {
+        return;   /* decoder not running (idle/stop transition) */
+    }
+    if (permille > 1000) {
+        permille = 1000;
+    }
+    s_seek_permille = permille;
+    s_seek_req = true;
+    if (s_task != NULL) {
+        xTaskNotifyGive(s_task);
+    }
+}
+
+void player_progress(uint16_t *permille, uint32_t *elapsed_sec,
+                     uint32_t *duration_sec)
+{
+    /* Cross-task snapshot: read the volatile rate once, then samples/frames.
+     * A mid-read track switch can still mix values; the UI polls every frame
+     * and the next read is consistent, so a single transient is harmless. */
+    const uint32_t rate = s_locked_rate;
+    const uint32_t played = s_played_samples;
+    const uint32_t frames = s_total_frames;
+
+    uint32_t elapsed = 0;
+    uint32_t duration = 0;
+    uint16_t pm = 0;
+    if (rate > 0) {
+        elapsed = played / rate;
+        if (frames > 0) {
+            const uint64_t total_samples = (uint64_t)frames * 1152;
+            duration = (uint32_t)(total_samples / rate);
+            pm = (uint16_t)(((uint64_t)played * 1000) / total_samples);
+            if (pm > 1000) {
+                pm = 1000;   /* decoder delay / rounding can overshoot slightly */
+            }
+        }
+    }
+    if (permille != NULL)   *permille = pm;
+    if (elapsed_sec != NULL)  *elapsed_sec = elapsed;
+    if (duration_sec != NULL) *duration_sec = duration;
 }
 
 void player_play(const char *path)

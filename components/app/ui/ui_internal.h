@@ -63,8 +63,18 @@ typedef enum {
 #define LIST_SCROLL_MS      300
 #define LIST_SCROLL_GAP     8
 #define LIST_LINE_W         (UI_SCREEN_W - 32)
-/* Status-bar (pl_prog) text width: the full line minus the 8 px page margins. */
-#define PROG_LINE_W         (UI_SCREEN_W - 16)
+/* Player status row (y=196) geometry: the track-name marquee on the left,
+ * the elapsed/duration readout right-aligned on the right.
+ *
+ * The time column is sized for the common "mm:ss/mm:ss" string: with the
+ * lv_font_cn_16 advances (digits 141/16 -> 9 px after LVGL's whole-px step,
+ * ':' 69/16 -> 4 px, '/' 100/16 -> 6 px) "12:34/56:78" needs 86 px, and 92 px
+ * leaves a 6 px margin. A track longer than 99 minutes (three-digit minutes)
+ * needs 104 px and would clip its leading digits on the left — accepted in
+ * exchange for giving the song-name column the extra room. The name column
+ * takes the rest of the 304 px line (204 px) plus an 8 px gutter. */
+#define PROG_TIME_W         92
+#define PROG_NAME_W         (UI_TEXT_W - PROG_TIME_W - 8)
 /* Scratch size: a status-bar "source·track" string is two MP3_NAME_LEN names. */
 #define MQ_SRC_LEN          (MP3_NAME_LEN * 2 + 8)
 
@@ -105,7 +115,8 @@ typedef struct {
      * the music source/track list, the Bluetooth device list and the ebook
      * source/book list. See ui_widgets.h. */
     ui_list_t pl_list;
-    lv_obj_t *pl_prog;
+    lv_obj_t *pl_prog;       /* player status row: track-name marquee (left) */
+    lv_obj_t *pl_prog_time;  /* player status row: elapsed/duration (right) */
 
     ui_list_t bt_list;
     lv_obj_t *bt_status;
@@ -126,6 +137,9 @@ typedef struct {
     lv_obj_t *pl_panel_name;
     lv_obj_t *pl_panel_state;
     lv_obj_t *pl_panel_vol;     /* volume readout on the panel (e.g. 24/40) */
+    lv_obj_t *pl_panel_prog;    /* elapsed/duration readout (e.g. 01:23/04:56) */
+    lv_obj_t *pl_panel_bar;     /* 4px playback progress bar above the buttons */
+    lv_obj_t *pl_panel_hint;    /* panel-local hint row (seek mode swaps text) */
     lv_obj_t *pl_panel_btn[5];  /* 上一曲 / 播放暂停 / 下一曲 / 停止 / 循环 */
 
     lv_group_t *group;

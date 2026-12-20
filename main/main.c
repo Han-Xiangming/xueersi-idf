@@ -8,6 +8,7 @@
  */
 
 #include <unistd.h>
+#include <string.h>
 #include <sys/param.h>
 
 #include "board_config.h"
@@ -71,6 +72,13 @@ static int IRAM_ATTR xm_console_vprintf(const char *fmt, va_list ap)
     int n = vsnprintf(buf, sizeof(buf), fmt, ap);
     if (n < 0) {
         return 0;
+    }
+    /* Bluedroid floods "l2cab is_cong_cback_context" errors while an A2DP
+     * L2CAP channel is congested. Feed a counter to the BT module so it can
+     * self-heal (SUSPEND->START) after a sustained burst; the counter call is
+     * IRAM-safe and only bumps volatile state. */
+    if (strstr(buf, "is_cong_cback_context") != NULL) {
+        bluetooth_audio_note_congestion();
     }
     if (n > (int)sizeof(buf) - 1) {
         n = (int)sizeof(buf) - 1;

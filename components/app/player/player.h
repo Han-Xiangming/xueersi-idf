@@ -215,8 +215,34 @@ player_state_t player_state(void);
 /* Basename of the track currently loaded, or "" if idle. */
 const char *player_current_name(void);
 
-/* (playback progress intentionally omitted: byte-offset percentage is
- * inaccurate for VBR MP3 and is not surfaced anywhere in the UI) */
+/* Identity snapshot of the loaded track. The name alone is not an identity:
+ * two folders can hold the same basename. `path_hash` is an FNV-1a hash of the
+ * full path (0 when idle), `index` is the current playlist index (-1 when
+ * unresolved), and `generation` bumps on EVERY track load — including a replay
+ * of the same path. Any out pointer may be NULL.
+ *
+ * The UI uses (path_hash, generation) instead of name comparison to detect
+ * "the player switched tracks" reliably, while still copying `name` for
+ * display. Cross-task safe: all fields are plain word-sized volatile views of
+ * the decode task's state. */
+void player_song_snapshot(const char **name, uint32_t *path_hash,
+                          int *index, uint32_t *generation);
+
+/* Playback progress, counted in DECODED SAMPLES (not byte offset, so it is
+ * accurate for VBR MP3). `permille` is 0..1000; elapsed_sec/duration_sec are
+ * seconds. Any out pointer may be NULL. duration_sec is 0 when the file has no
+ * Xing/Info frame count (the UI should then show an indeterminate position).
+ * Safe to call from the UI task at any time. */
+void player_progress(uint16_t *permille, uint32_t *elapsed_sec,
+                     uint32_t *duration_sec);
+
+/* Seek within the CURRENT track to `permille` (0..1000) of playback time.
+ * No-op unless a track is PLAYING/PAUSED. The request is posted to the decode
+ * task and applied at the next frame boundary (same handshake as other
+ * controls); it stays inside the same track and preserves the format lock, so
+ * pitch never changes. UI trigger is intentionally not wired yet — this is the
+ * API for a future progress bar / ±10 s keys. */
+void player_seek(uint16_t permille);
 
 /* Start/restart playback. `path` is treated as an absolute path if it starts
  * with '/', otherwise it is resolved under PLAYER_ROOT (legacy basename use).

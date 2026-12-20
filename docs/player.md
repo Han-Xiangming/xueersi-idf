@@ -57,11 +57,14 @@ FATFS 目录遍历在 SDSPI 上耗时数十 ms，故列表由**独立扫描任�
 | `player_stop()` | 停止；释放 I2S 归属（`hw_audio_set_player_active(false)`）使解码背压立即退出并即时静音，解码循环退出时 `hw_audio_park()` 经 writer 分步排空 + 全环静默重写 + `disable/enable` re-arm 后冻结（避免下一首回放上首尾音），再通知任务 |
 | `player_repeat_mode()` | 当前循环模式（`PLAYER_REPEAT_ALL` 列表循环 / `PLAYER_REPEAT_ONE` 单曲循环 / `PLAYER_REPEAT_RANDOM` 随机播放） |
 | `player_repeat_toggle()` | 切换循环模式（UI 播放页按 Select 键触发）：列表→单曲→随机→列表 |
+| `player_progress(permille, elapsed, duration)` | 当前曲目进度快照（0..1000 千分比 / 已播秒 / 总秒；无 Xing 帧数时总秒为 0）；悬浮面板每 tick 轮询显示 |
+| `player_seek(permille)` | 对当前曲目在下一帧边界发起千分比 seek，保留格式锁；仅在 PLAYING/PAUSED 有效，由悬浮面板 Select 进度模式调用 |
+| `player_song_snapshot(name, path_hash, index, generation)` | 跨任务曲目身份快照：全路径 FNV-1a hash + 每次加载递增的 generation，用于区分同名不同路径及停止后重开同一首 |
 
 - 暂停/停止不阻塞：`hw_audio_write_pcm()` 在 `s_player_active=false` 时直接返回放弃剩余数据。
 - 解码健壮性：除「无同步字 / 解码错误过多（512 次）」外，新增**零进度护栏**——连续 16 帧「解码成功但既没消耗字节也没产出样本」的畸形帧判定为损坏并跳过该曲，专门防 libhelix 在特定帧上原地自旋（CPU 跑满、把停顿看门狗饿死、无任何日志的「静默冻结」）。解码任务同时订阅 ESP 任务看门狗（5s 卡死即带 backtrace 重启）作为最后兜底。
-- **LAME/Xing gapless**：`parse_gapless()` 在首帧 side-info 后找 Xing/Info + LAME 标签，取 encoder delay 高 12 位 + 解码器固定 529 样本延迟写入 `s_gapless_skip`；`decode_frame()` 按每声道样本数在首帧内裁掉预采样（立体声丢 L/R 对、单声道升混前丢），只丢整帧内部分，避免切到真实音频；无标签则跳过。打开曲目与单曲重播都会重新解析。
-- 播放进度（字节偏移百分比）对 VBR MP3 不准确，UI 不展示（`player.h` 注释明示）。
+- **LAME/Xing gapless**：`parse_gapless()` 在首帧 side-info 后找 Xing/Info + LAME 标签，取 encoder delay 高 12 位 + 解码器固定 529 样本延迟写入 `s_gapless_skip`，并用 LAME 延迟低 12 位记录尾部 padding、用 Xing 帧数计算 `total_frames*1152 - head_total + 529 - end_pad` 的尾部可裁上限；`decode_frame()` 按每声道样本数在首帧裁预采样（立体声丢 L/R 对、单声道升混前丢），在末帧裁尾部 padding，且只丢整帧内部分，避免切到真实音频；无标签则跳过。打开曲目与单曲重播都会重新解析。
+- **精确进度与 SEEK（显示与触发均已接入）**：`player_progress()` 按解码样本累计已播时长，时长取自 Xing/Info 帧数（无帧数则为 0/未知），避免 VBR 字节百分比误差；`player_seek(permille)` 优先用 Xing TOC 插值、否则线性字节回退，在下一个帧边界执行 `fseek` + 重建 helix 解码器并软 flush 音频管线。格式锁在首个有效帧确立，后续帧只校验不重配，seek / 单曲重绕都保留锁，因此不会因假帧头变速变调。播放器页状态行播放时为左 `[来源] 歌名` 跑马灯 + 右 `mm:ss/mm:ss` 时间（无进度条；空闲时整行居中显示状态消息），悬浮面板显示 `已播/总时长` 与 4px 进度条；Select 进入进度调节模式后 ←→ 以 ±10 秒步进（无 Xing 帧数时固定 5%），目标本地累积后调用 `player_seek()`，A 完成退出。
 - 采样率随首帧变化：`hw_audio_set_sample_rate()` 由解码任务同步调用。但 **I2S 通道不再重建**：通道在 init 时以 44100 建好并一路保持 RUNNING，非 44100 的音源由 `audio.c` 内的 SpeexDSP 定点重采样器（`quality=1`）软转（见 `docs/audio.md` §2）。重建通道会重置 DMA 描述符 credit 队列且不会 refill，是历史上"切歌后整条 I2S 静默卡死"的根因。
 
 ## 4. 循环模式与曲目切换

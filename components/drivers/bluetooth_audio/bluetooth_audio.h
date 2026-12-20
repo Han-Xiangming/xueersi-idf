@@ -124,6 +124,11 @@ void bluetooth_audio_set_bitpool(uint8_t bitpool);
 /* Current SBC bitpool cap (the value last set, or the compile-time default). */
 uint8_t bluetooth_audio_get_bitpool(void);
 
+/* Called by the global log hook for each Bluedroid "is_cong_cback_context"
+ * line. IRAM-safe: only bumps volatile counters; the actual stream restart is
+ * deferred to a safe task context. No-op when no A2DP stream is active. */
+void bluetooth_audio_note_congestion(void);
+
 /* === AVRCP remote control ===================================================
  * The device is an A2DP SOURCE, so it registers the AVRCP TARGET (TG) role and
  * lets a paired remote (the headset/speaker's media keys) drive local playback

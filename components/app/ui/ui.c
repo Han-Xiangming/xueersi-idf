@@ -102,6 +102,8 @@ static uint32_t        s_ext_sd_gen;      /* SD mount/unmount generation */
 static uint32_t        s_ext_scan_ver;    /* player's MP3 list refresh */
 static player_state_t  s_ext_pl_state = PLAYER_IDLE;
 static char            s_ext_pl_name[MP3_NAME_LEN];
+static uint32_t        s_ext_pl_path_hash;
+static uint32_t        s_ext_pl_gen;
 static uint32_t        s_ext_eb_scan_ver;
 static uint32_t        s_ext_eb_cnt_ver;
 static uint8_t         s_ext_bat_pct = UINT8_MAX;   /* forces first paint */
@@ -792,6 +794,11 @@ void ui_enter_page(ui_page_t page)
     s_ui.hint = NULL;
     s_ui.eb_bar = NULL;
     s_ui.eb_pct = NULL;
+    /* The player page's status-row labels die with the old page container.
+     * Clear the handles so the tick-level marquee cannot touch freed
+     * objects between the delete and the rebuild below. */
+    s_ui.pl_prog = NULL;
+    s_ui.pl_prog_time = NULL;
     ui_build_page_content(s_ui.page);
     /* Force the selection highlight to repaint on the freshly built page, and
      * mark the page dirty so the first on-change refresh actually runs. */
@@ -885,14 +892,22 @@ static bool ui_external_changed(void)
     }
 
     /* Player state / track affects the PLAYER page and the global mini
-     * player bar, so watch it on every page. */
+     * player bar, so watch it on every page. Compare the player's identity
+     * snapshot (full-path hash + generation), not the basename: two folders
+     * can hold the same song name, and a stop/restart of the same path must
+     * also repaint. The name is still copied for display only. */
     player_state_t st = player_state();
-    const char *nm    = player_current_name();
+    const char *nm = NULL;
+    uint32_t path_hash = 0;
+    uint32_t song_gen = 0;
+    player_song_snapshot(&nm, &path_hash, NULL, &song_gen);
     if (st != s_ext_pl_state
-        || strncmp(nm, s_ext_pl_name, MP3_NAME_LEN - 1) != 0) {
+        || path_hash != s_ext_pl_path_hash
+        || song_gen != s_ext_pl_gen) {
         s_ext_pl_state = st;
-        strncpy(s_ext_pl_name, nm, MP3_NAME_LEN - 1);
-        s_ext_pl_name[MP3_NAME_LEN - 1] = '\0';
+        s_ext_pl_path_hash = path_hash;
+        s_ext_pl_gen = song_gen;
+        copy_text(s_ext_pl_name, sizeof(s_ext_pl_name), nm);
         changed = true;
     }
 
