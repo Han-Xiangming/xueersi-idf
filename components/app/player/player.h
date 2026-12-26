@@ -72,6 +72,20 @@ void player_init(void);
  * arming would just reboot the device every 30 s. */
 bool player_watchdog_started(void);
 
+/* Central playback-period Flash-write gate. NVS commits call spi_flash, which
+ * disables both cores' caches and can stall PSRAM/SDSPI traffic while audio is
+ * streaming. Returns false while PLAYING; callers must defer writes (dirty
+ * flag + later commit) instead of calling nvs_commit/nvs_erase_key. */
+bool player_flash_write_allowed(void);
+
+/* Called by the LVGL task once per loop so player_watch_task can detect a
+ * frozen UI task (which the RTC WDT feeder alone would otherwise mask). */
+void player_watch_lvgl_checkin(void);
+
+/* Snapshot of the task check-in counters used by player_watch_task, for the
+ * console `stats` command. Any pointer may be NULL. */
+void player_watch_beats(uint32_t *lvgl_beat, uint32_t *writer_beat);
+
 /* --- Playback errors ---------------------------------------------------
  * The player reports WHY a track/playback failed instead of failing silent.
  * The error is sticky: it is set when a track is aborted (corrupt file,

@@ -183,6 +183,17 @@ audio_write_result_t hw_audio_write_pcm(int16_t *stereo_frames, size_t frames);
  * must NOT start playback before this returns true. */
 bool hw_audio_is_ready(void);
 
+/* Monotonic loop counter bumped by the I2S DMA writer task. Used by the
+ * system watchdog to detect a wedged writer (e.g. cache-off PSRAM stall or
+ * an unrecoverable I2S DMA hang) that mp3_watch would otherwise mask. */
+uint32_t hw_audio_writer_beat(void);
+
+/* Diagnostic counters for the serial console `stats` command. Any pointer
+ * may be NULL. */
+void hw_audio_link_stats(uint32_t *underruns, uint32_t *slow_writes,
+                         uint32_t *write_fails, uint32_t *early_warnings,
+                         uint32_t *recoveries);
+
 /* True while the MP3 player owns the I2S bus AND the channel is actually
  * clocking data to the DAC (i.e. sound is being emitted). Safe for other
  * drivers (e.g. the battery gauge) to probe load state without touching

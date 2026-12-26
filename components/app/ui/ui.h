@@ -72,3 +72,8 @@ void ui_refresh(void);
  * PLAYING to protect the I2S/PSRAM path). Called by main on the standby edge
  * so settings survive a power-off after the user stops interacting. */
 void ui_settings_flush_force(void);
+
+/* Show a short toast on the hint row from outside the UI component (e.g.
+ * low-battery protection handled on the LVGL task). Must be called on the
+ * LVGL task. */
+void ui_show_toast(const char *msg);

@@ -18,6 +18,13 @@ typedef void (*hw_sd_pre_unmount_cb_t)(void);
 
 void hw_sd_set_pre_unmount_cb(hw_sd_pre_unmount_cb_t cb);
 
+/* True only while the card is mounted AND the teardown gate is open. Callers
+ * performing FATFS I/O from other tasks must check this before starting a new
+ * open/read, and pair hw_sd_io_enter()/hw_sd_io_exit() around a sector read. */
+bool hw_sd_is_ready(void);
+bool hw_sd_io_enter(void);
+void hw_sd_io_exit(void);
+
 void hw_sd_try_mount(void);
 /* Periodic hotplug maintenance: retry mounting when absent, probe the card
  * when mounted and unmount it after repeated probe failures. Call about once

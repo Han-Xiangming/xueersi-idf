@@ -683,10 +683,23 @@ static void ui_set_rescan_enter(void)
 
 static void ui_set_reset_enter(void)
 {
+    /* nvs_flash_erase() is the longest cache-off operation in the firmware:
+     * while the decode task streams PSRAM-backed PCM, disabling the flash
+     * cache can wedge both cores / SDSPI (the playback freeze failure mode).
+     * Refuse destructive erasure until playback stops, matching Pebby-Player's
+     * app_player_ui_require_stopped() guard. */
+    if (!player_flash_write_allowed()) {
+        set_action(UI_STR_STOP_FIRST);
+        return;
+    }
     /* Restore NVS to factory defaults: wipe the whole NVS partition and
      * reboot. Boot will re-create every setting at its default. */
     set_action(UI_STR_RESETTING);
     ui_refresh();
+    /* Drop pending debounced settings: committing them now would only be
+     * erased microseconds later, and a re-armed timer after reboot could
+     * otherwise rewrite stale values. */
+    s_save_pending = 0;
     nvs_flash_erase();
     esp_restart();
 }

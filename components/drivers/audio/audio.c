@@ -37,6 +37,7 @@
 #include "driver/i2s_std.h"   /* i2s_chan_handle_t / i2s_channel_init_std_mode / i2s_gpio_config_t */
 #include "esp_err.h"
 #include "esp_log.h"
+#include "esp_system.h"       /* esp_restart: last resort on unrecoverable I2S link */
 #include "esp_timer.h"
 #include "esp_attr.h"          /* EXT_RAM_BSS_ATTR for the resampler scratch */
 #include "freertos/FreeRTOS.h"
@@ -274,6 +275,22 @@ static uint32_t s_wr_errs;
  * a wedged DMA as a logged stall instead of a silent portMAX_DELAY freeze. */
 static uint32_t s_wr_stalls;
 
+/* I2S link fault detection / recovery (writer task is the sole owner).
+ * A bit-shifted / wedged TX out-link produces continuous "滋滋滋" static and
+ * persists across stop+play until the channel is rebuilt. Consecutive DMA
+ * write timeouts (50 ms each) trip a full channel teardown + re-init; the
+ * reset in i2s_channel_enable() (i2s_hal_tx_reset + gdma_reset + TX FIFO
+ * flush) is the only way to clear a misaligned out-link in firmware. */
+#define AUDIO_LINK_FAIL_LIMIT 4
+static uint32_t s_link_fail_streak;
+static uint32_t s_recover_attempts;
+static volatile uint32_t s_writer_beat;
+
+uint32_t hw_audio_writer_beat(void)
+{
+    return s_writer_beat;
+}
+
 /* Diagnostic-only I2S write timing. With the writer capped at one DMA
  * descriptor (~23 ms at 44.1 kHz), only log writes clearly above that. Nothing
  * here changes the write timeout or retry behavior. */
@@ -306,6 +323,72 @@ static volatile size_t s_ring_bytes;
  * and the writer task (decrement) so the non-atomic read-modify-write can
  * never lose an update. */
 static portMUX_TYPE s_ring_lock = portMUX_INITIALIZER_UNLOCKED;
+
+/* Early-warning of an I2S TX out-link losing frame sync. A burst of real
+ * underruns or DMA write failures inside 2 s precedes the continuous
+ * "滋滋滋" bit-shifted static; instead of waiting for AUDIO_LINK_FAIL_LIMIT
+ * hard 50 ms timeouts, prime a short zero frame to keep BCLK/LRCK in
+ * Philips-I2S alignment while the decoder catches up. */
+#define AUDIO_STRESS_WINDOW_US   2000000
+#define AUDIO_STRESS_LIMIT       8
+static uint32_t s_stress_events;
+static int64_t  s_stress_win_us;
+static uint32_t s_early_warnings;
+static uint32_t s_underrun_total;
+
+/* Direct bounded silence fill (no i2s_write_bounded) so the early-warning
+ * path can be called from inside a failed write without recursing. */
+static void audio_prime_silence(void)
+{
+    if (s_i2s_chan == NULL) {
+        return;
+    }
+    for (int i = 0; i < 4; ++i) {
+        size_t w = 0;
+        if (i2s_channel_write(s_i2s_chan, s_seam_silence,
+                              sizeof(s_seam_silence), &w,
+                              pdMS_TO_TICKS(20)) != ESP_OK) {
+            break;
+        }
+    }
+}
+
+static void audio_note_link_stress(int64_t now_us)
+{
+    bool fire = false;
+    taskENTER_CRITICAL(&s_ring_lock);
+    if (s_stress_win_us == 0 ||
+        now_us - s_stress_win_us > AUDIO_STRESS_WINDOW_US) {
+        s_stress_win_us = now_us;
+        s_stress_events = 0;
+    }
+    if (++s_stress_events >= AUDIO_STRESS_LIMIT) {
+        s_stress_events = 0;
+        s_early_warnings++;
+        fire = true;
+    }
+    taskEXIT_CRITICAL(&s_ring_lock);
+    if (fire) {
+        ESP_LOGW(TAG,
+                 "[AUDIO] I2S early-warning: %u link stress events in 2 s "
+                 "(underruns=%u slow=%u fails=%u stalls=%u); priming silence",
+                 (unsigned)AUDIO_STRESS_LIMIT, (unsigned)s_underrun_total,
+                 (unsigned)s_i2s_slow_writes, (unsigned)s_i2s_write_fails,
+                 (unsigned)s_wr_stalls);
+        audio_prime_silence();
+    }
+}
+
+void hw_audio_link_stats(uint32_t *underruns, uint32_t *slow_writes,
+                         uint32_t *write_fails, uint32_t *early_warnings,
+                         uint32_t *recoveries)
+{
+    if (underruns)      *underruns      = s_underrun_total;
+    if (slow_writes)    *slow_writes    = s_i2s_slow_writes;
+    if (write_fails)    *write_fails    = s_i2s_write_fails;
+    if (early_warnings) *early_warnings = s_early_warnings;
+    if (recoveries)     *recoveries     = s_recover_attempts;
+}
 
 /* Diagnostic-only consumer state. These used to be static locals inside the
  * writer task; they live at file scope only so the producer's "PCM ring full"
@@ -1039,6 +1122,7 @@ static bool i2s_write_bounded(const void *data, size_t len)
 
     if (rc == ESP_OK) {
         s_wr_stalls = 0;
+        s_link_fail_streak = 0;
         if (dur_us > I2S_SLOW_WRITE_US || w < len) {
             s_i2s_slow_writes++;
             if (now_us - s_i2s_slow_log_us > 1000000) {
@@ -1055,6 +1139,7 @@ static bool i2s_write_bounded(const void *data, size_t len)
     }
 
     s_i2s_write_fails++;
+    s_link_fail_streak++;
     if (++s_wr_stalls >= 8) {
         ESP_LOGE(TAG, "[ERROR] i2s_channel_write stalled (rc=%d): DMA wedged?",
                  (int)rc);
@@ -1068,6 +1153,9 @@ static bool i2s_write_bounded(const void *data, size_t len)
                  (unsigned)s_i2s_write_fails, (unsigned)s_i2s_slow_writes,
                  (unsigned)s_wr_stalls);
         s_i2s_fail_log_us = now_us;
+    }
+    if (s_player_active) {
+        audio_note_link_stress(now_us);
     }
     return false;
 }
@@ -1117,6 +1205,8 @@ static void i2s_seam_rearm(void)
  * (s_rate) and is left ENABLED; the writer task gates it (pause/resume via
  * s_parked / route) — never a runtime reconfig that could wedge the ESP32
  * out-link. The board pins are the old std-mode config. */
+static void audio_recover_link(void);
+
 static void i2s_writer_task(void *arg)
 {
     /* Silence fill lives in s_seam_silence (file scope) and is applied via
@@ -1138,6 +1228,12 @@ static void i2s_writer_task(void *arg)
      * the writer is streaming again, so the next park/BT pause rearms once. */
     bool pause_rearmed = false;
     for (;;) {
+        s_writer_beat++;
+        /* A wedged / bit-shifted I2S out-link persists across stop+play;
+         * rebuild the channel from scratch after a streak of write timeouts. */
+        if (s_link_fail_streak >= AUDIO_LINK_FAIL_LIMIT) {
+            audio_recover_link();
+        }
         if (s_flush_req) {
             /* Capture the generation this flush will satisfy. A newer request
              * arriving mid-flush bumps s_flush_req_gen; we must NOT clear its
@@ -1353,7 +1449,9 @@ static void i2s_writer_task(void *arg)
                         s_post_peak = a;
                     }
                 }
-                i2s_write_bounded(item, written);
+                if (i2s_write_bounded(item, written)) {
+                    s_recover_attempts = 0;   /* sustained healthy streaming */
+                }
                 vRingbufferReturnItem(s_pcm_rb, item);
                 s_w_chunks++;
                 int64_t dma_us = esp_timer_get_time();
@@ -1377,7 +1475,9 @@ static void i2s_writer_task(void *arg)
              * an episode with the ring's fill level; at most once per second. */
             if (s_player_active) {
                 s_underruns++;
+                s_underrun_total++;
                 int64_t now_us = esp_timer_get_time();
+                audio_note_link_stress(now_us);
                 if (now_us - s_underrun_log_us > 1000000) {
                     ESP_LOGW(TAG,
                              "[AUDIO] I2S underrun: ring empty while playing, "
@@ -1392,7 +1492,9 @@ static void i2s_writer_task(void *arg)
     }
 }
 
-static esp_err_t audio_create_channel(void)
+/* Create + enable the i2s_std TX channel. Called once at init and again by
+ * audio_recover_link() after tearing down a wedged out-link. */
+static esp_err_t audio_open_channel(void)
 {
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
     chan_cfg.dma_desc_num  = I2S_DMA_DESC_NUM;
@@ -1443,11 +1545,79 @@ static esp_err_t audio_create_channel(void)
         s_i2s_chan = NULL;
         return rc;
     }
+    return ESP_OK;
+}
+
+static void audio_close_channel(void)
+{
+    if (s_i2s_chan == NULL) {
+        return;
+    }
+    /* disable() forces any in-progress write to exit, stops BCLK/WS and clears
+     * curr_ptr/rw_pos; del() releases the DMA descriptor ring and queues. */
+    i2s_channel_disable(s_i2s_chan);
+    i2s_del_channel(s_i2s_chan);
+    s_i2s_chan = NULL;
+}
+
+/* Rebuild the I2S TX channel after a run of DMA write timeouts. A wedged or
+ * bit-shifted out-link emits continuous "滋滋滋" static and survives stop/play
+ * because MAX98357 has no software mute pin; the only in-firmware cure is a
+ * full teardown + re-init (i2s_channel_enable() resets I2S TX + GDMA + FIFO),
+ * preceded by zero frames so the Class-D amp never sees a DC jump. Runs only
+ * inside i2s_writer_task, the sole owner of the channel. */
+static void audio_recover_link(void)
+{
+    if (++s_recover_attempts >= 3) {
+        ESP_DRAM_LOGE(TAG, "[AUDIO] I2S link failed after %u rebuilds; restarting",
+                      (unsigned)s_recover_attempts);
+        esp_restart();
+    }
+    ESP_DRAM_LOGE(TAG, "[AUDIO] I2S link stalled %u writes, rebuilding channel",
+                  (unsigned)s_link_fail_streak);
+    /* Drop stale PCM (may be misaligned / belong to the corrupted epoch). */
+    if (s_pcm_rb != NULL) {
+        uint8_t *it; size_t len;
+        while ((it = (uint8_t *)xRingbufferReceive(s_pcm_rb, &len, 0)) != NULL) {
+            vRingbufferReturnItem(s_pcm_rb, it);
+        }
+    }
+    taskENTER_CRITICAL(&s_ring_lock);
+    s_ring_bytes = 0;
+    taskEXIT_CRITICAL(&s_ring_lock);
+
+    audio_close_channel();
+    esp_err_t rc = audio_open_channel();
+    if (rc != ESP_OK) {
+        /* No usable audio path left: reset cleanly so the next boot prints
+         * [BOOT] reset reason: software instead of hanging in static. */
+        ESP_DRAM_LOGE(TAG, "[AUDIO] I2S rebuild failed (%s); restarting",
+                      esp_err_to_name(rc));
+        esp_restart();
+    }
+    /* Preload the freshly reset out-link with digital silence so BCLK/LRCK
+     * are in a known Philips-I2S frame alignment before real PCM resumes. */
+    for (int i = 0; i < 16; ++i) {
+        if (!i2s_write_bounded(s_seam_silence, sizeof(s_seam_silence))) {
+            break;
+        }
+    }
+    taskENTER_CRITICAL(&s_ring_lock);
+    s_wr_stalls = 0;
+    s_link_fail_streak = 0;
+    taskEXIT_CRITICAL(&s_ring_lock);
+    ESP_DRAM_LOGE(TAG, "[AUDIO] I2S link rebuilt (silence preloaded)");
+}
+
+static esp_err_t audio_create_channel(void)
+{
+    if (audio_open_channel() != ESP_OK) {
+        return ESP_FAIL;
+    }
     s_pcm_rb = xRingbufferCreate(PCM_RING_BYTES, RINGBUF_TYPE_BYTEBUF);
     if (s_pcm_rb == NULL) {
         ESP_LOGE(TAG, "[AUDIO] PCM ringbuf alloc failed");
-        i2s_del_channel(s_i2s_chan);
-        s_i2s_chan = NULL;
+        audio_close_channel();
         return ESP_FAIL;
     }
     /* Pin to Core 1: this is the final real-time link (PCM ring -> I2S DMA).
@@ -1472,8 +1642,7 @@ static esp_err_t audio_create_channel(void)
         ESP_LOGE(TAG, "[AUDIO] i2s writer task create failed");
         vRingbufferDelete(s_pcm_rb);
         s_pcm_rb = NULL;
-        i2s_del_channel(s_i2s_chan);
-        s_i2s_chan = NULL;
+        audio_close_channel();
         return ESP_FAIL;
     }
     return ESP_OK;

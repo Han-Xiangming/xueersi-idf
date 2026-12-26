@@ -27,9 +27,14 @@
 #include "ui.h"
 #include "player.h"
 #include "ebook.h"
+#include "ebook_progress.h"
 #include "rtc_wdt.h"
+#include "driver/uart.h"
 #include "esp_attr.h"
+#include "esp_debug_helpers.h"
+#include "esp_heap_caps.h"
 #include "esp_system.h"
+#include "esp_timer.h"
 #include "hal/uart_ll.h"
 
 /* LVGL UI refresh cadence in the main loop (milliseconds). */
@@ -46,28 +51,54 @@ static const char *TAG = "xiaomiao_dash";
  * in ui_pages_player.c then works without extra synchronisation). */
 #define AVRC_NAV_QUEUE_LEN 4
 static QueueHandle_t s_avrc_nav_q;
+/* Low-battery callback fires on the battery timer task; defer the actual
+ * stop/flash-commit work to the LVGL task, which owns UI and settings. */
+static volatile bool s_battery_low_pending;
 
-/* --- Non-blocking console log sink --------------------------------------
- * The default console path (VFS -> uart driver) can BLOCK the caller for a
- * long time, and it must never be called from inside a vprintf hook (the
- * driver's internal ESP_RETURN_* / ESP_LOG* macros re-enter the log
- * subsystem -> recursive lock -> assert). This sink talks to the UART0
- * hardware FIFO DIRECTLY through the HAL LL layer: no driver, no esp_log,
- * no ISR, no blocking. If the TX FIFO does not drain (wedged UART,
- * disconnected USB-serial), the line is dropped after a short bounded
- * spin instead of hanging the caller. Logging can therefore never wedge a
- * task again, which is the mechanism behind the "logs freeze, only reboot
- * recovers, screen still alive" crashes. */
+/* --- Non-blocking console log sink + diagnostic commands ----------------
+ * music_nano/console.c pattern: the vprintf hook only formats a line and
+ * posts it to a queue; a dedicated low-priority console task is the sole
+ * writer to UART0's TX FIFO. No cross-core spinlock (the old s_log_tx_mux
+ * disabled interrupts on whichever core happened to log), and a wedged UART
+ * can never hold up a producer task — the queue simply fills and drops lines.
+ * ERROR lines and pre-scheduler logs bypass the queue so fault diagnostics
+ * survive a log flood. The console task also parses UART0 RX commands
+ * (help / stats / backtrace / reset-reason). */
 #define XM_LOG_BUF      512
-#define XM_TX_SPIN_MAX  2000   /* ~µs-scale bounded spin per byte */
-static portMUX_TYPE s_log_tx_mux = portMUX_INITIALIZER_UNLOCKED;
+#define XM_LOG_QUEUE    24
+#define XM_TX_SPIN_MAX  2000   /* bounded spin per byte on a wedged TX FIFO */
+#define XM_CMD_BUF      64
+
+typedef struct {
+    uint16_t len;
+    char buf[XM_LOG_BUF];
+} xm_log_line_t;
+
+static QueueHandle_t s_log_q;
+static bool s_uart_rx_ready;
+static const char *reset_reason_name(esp_reset_reason_t r);
+
+/* Direct LL FIFO write: sole caller is the console task (or the vprintf hook
+ * on the ERROR / pre-scheduler path), so no lock is needed. */
+static int IRAM_ATTR xm_console_write_direct(const char *buf, int n)
+{
+    uart_dev_t *hw = UART_LL_GET_HW(UART_NUM_0);
+    for (int i = 0; i < n; i++) {
+        int spins = 0;
+        while (uart_ll_get_txfifo_len(hw) == 0) {
+            if (++spins >= XM_TX_SPIN_MAX) {
+                return i;   /* TX wedged: drop the rest of the line */
+            }
+        }
+        uart_ll_write_txfifo(hw, (const uint8_t *)&buf[i], 1);
+    }
+    return n;
+}
 
 static int IRAM_ATTR xm_console_vprintf(const char *fmt, va_list ap)
 {
     /* Stack-local, not static: esp_log_set_vprintf() is called from LVGL,
-     * decode, BT and scan tasks concurrently. A shared static buffer let two
-     * log lines interleave mid-format; a per-call buffer costs 512 bytes of
-     * stack (safe on every task here) and needs no lock in this IRAM hook. */
+     * decode, BT and scan tasks concurrently. */
     char buf[XM_LOG_BUF];
     int n = vsnprintf(buf, sizeof(buf), fmt, ap);
     if (n < 0) {
@@ -83,28 +114,35 @@ static int IRAM_ATTR xm_console_vprintf(const char *fmt, va_list ap)
     if (n > (int)sizeof(buf) - 1) {
         n = (int)sizeof(buf) - 1;
     }
-    /* Serialise the FIFO write so two tasks cannot interleave bytes from
-     * different lines. The spin is bounded (XM_TX_SPIN_MAX), so the critical
-     * section cannot hang; it only disables interrupts for a few µs per byte
-     * on a healthy UART. TX-wedge path exits through the single exit below. */
-    uart_dev_t *hw = UART_LL_GET_HW(UART_NUM_0);
-    int sent = n;
-    portENTER_CRITICAL_SAFE(&s_log_tx_mux);
-    for (int i = 0; i < n; i++) {
-        int spins = 0;
-        while (uart_ll_get_txfifo_len(hw) == 0) {
-            if (++spins >= XM_TX_SPIN_MAX) {
-                sent = i;   /* TX wedged: drop the rest of the line */
-                break;
-            }
-        }
-        if (spins >= XM_TX_SPIN_MAX) {
-            break;
-        }
-        uart_ll_write_txfifo(hw, (const uint8_t *)&buf[i], 1);
+    if (n <= 0) {
+        return 0;
     }
-    portEXIT_CRITICAL_SAFE(&s_log_tx_mux);
-    return sent;
+    /* Critical diagnostics bypass the queue so a log flood cannot erase the
+     * very evidence needed to diagnose the freeze. These lines are low-rate. */
+    const bool critical =
+        (buf[0] == 'E') ||
+        (strstr(buf, "[BOOT]") != NULL) ||
+        (strstr(buf, "[WATCHDOG]") != NULL) ||
+        (strstr(buf, "[BATT]") != NULL) ||
+        (strstr(buf, "[STATS]") != NULL) ||
+        (strstr(buf, "[CONSOLE]") != NULL);
+    if (s_log_q == NULL ||
+        xTaskGetSchedulerState() == taskSCHEDULER_NOT_STARTED ||
+        critical) {
+        return xm_console_write_direct(buf, n);
+    }
+    xm_log_line_t line;
+    line.len = (uint16_t)n;
+    memcpy(line.buf, buf, (size_t)n);
+    if (xPortInIsrContext()) {
+        BaseType_t woke = pdFALSE;
+        const BaseType_t ok = xQueueSendFromISR(s_log_q, &line, &woke);
+        if (woke) {
+            portYIELD_FROM_ISR();
+        }
+        return (ok == pdTRUE) ? n : 0;
+    }
+    return (xQueueSend(s_log_q, &line, 0) == pdTRUE) ? n : 0;
 }
 
 /* --- Last-resort RTC watchdog -------------------------------------------
@@ -205,6 +243,23 @@ static void xiaomiao_sd_pre_unmount(void)
     player_sd_release();
 }
 
+static void xiaomiao_battery_low(void)
+{
+    s_battery_low_pending = true;
+}
+
+static void xiaomiao_handle_battery_low(void)
+{
+    s_battery_low_pending = false;
+    ESP_LOGW(TAG, "[BATT] sustained low voltage: stopping playback, saving progress");
+    /* Stop first so the playback Flash-write gate opens before any NVS commit. */
+    player_stop();
+    ebook_progress_flush();
+    ebook_progress_flush_pending();
+    ui_settings_flush_force();
+    ui_show_toast("电量过低");
+}
+
 static void lvgl_task(void *arg)
 {
     lv_group_t *group = (lv_group_t *)arg;
@@ -221,6 +276,14 @@ static void lvgl_task(void *arg)
     hw_lcd_display_on();
 
     while (true) {
+        /* Check in with the RTC-WDT feeder task (player_watch_task): a hung
+         * LVGL task would otherwise be masked by mp3_watch still feeding. */
+        player_watch_lvgl_checkin();
+
+        if (s_battery_low_pending) {
+            xiaomiao_handle_battery_low();
+        }
+
         /* Drain AVRCP media-key navigation on the UI task (see queue above).
          * Idle presses are ignored, matching the player-page key handler. */
         int8_t nav;
@@ -248,6 +311,8 @@ static void lvgl_task(void *arg)
         if (lv_tick_elaps(last_update_ms) >= UI_REFRESH_PERIOD_MS) {
             last_update_ms = lv_tick_get();
             ui_refresh();
+            /* Commit any NVS mirror / clear deferred while audio was playing. */
+            ebook_progress_flush_pending();
         }
 
         uint32_t delay_ms = lv_timer_handler();
@@ -277,6 +342,105 @@ static void lvgl_task(void *arg)
     }
 }
 
+static void xm_console_handle_cmd(const char *cmd)
+{
+    if (strcmp(cmd, "help") == 0) {
+        ESP_LOGI(TAG, "[CONSOLE] commands: help, stats, backtrace, reset-reason");
+    }
+    else if (strcmp(cmd, "stats") == 0) {
+        uint32_t und = 0, slow = 0, fails = 0, warns = 0, rec = 0;
+        hw_audio_link_stats(&und, &slow, &fails, &warns, &rec);
+        ESP_LOGI(TAG,
+                 "[STATS] uptime=%llu s reset=%d heap=%u B min_free=%u B "
+                 "dram_free=%u B psram_free=%u B tasks=%u",
+                 (unsigned long long)(esp_timer_get_time() / 1000000),
+                 (int)esp_reset_reason(),
+                 (unsigned)esp_get_free_heap_size(),
+                 (unsigned)esp_get_minimum_free_heap_size(),
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+                 (unsigned)uxTaskGetNumberOfTasks());
+        uint32_t lvgl_beat = 0, writer_beat = 0;
+        player_watch_beats(&lvgl_beat, &writer_beat);
+        ESP_LOGI(TAG,
+                 "[STATS] bat=%.2f V %u%% player=%d sd_ready=%d "
+                 "beats(lvgl=%u i2s_wr=%u) "
+                 "audio(underruns=%u slow=%u fails=%u early=%u rebuilds=%u)",
+                 hw_battery_voltage(), (unsigned)hw_battery_percent(),
+                 (int)player_state(), (int)hw_sd_is_ready(),
+                 (unsigned)lvgl_beat, (unsigned)writer_beat,
+                 (unsigned)und, (unsigned)slow, (unsigned)fails,
+                 (unsigned)warns, (unsigned)rec);
+    }
+    else if (strcmp(cmd, "backtrace") == 0) {
+        ESP_LOGW(TAG, "[CONSOLE] backtrace of all tasks");
+        esp_backtrace_print_all_tasks(12);
+    }
+    else if (strcmp(cmd, "reset-reason") == 0) {
+        const esp_reset_reason_t rr = esp_reset_reason();
+        ESP_LOGI(TAG, "[BOOT] reset reason: %s (%d)",
+                 reset_reason_name(rr), (int)rr);
+    }
+    else if (cmd[0] != '\0') {
+        ESP_LOGW(TAG, "[CONSOLE] unknown command: %s", cmd);
+    }
+}
+
+static void xm_console_task(void *arg)
+{
+    (void)arg;
+    char cmd[XM_CMD_BUF];
+    uint8_t cmd_len = 0;
+    uint8_t ch;
+    xm_log_line_t line;
+    for (;;) {
+        /* Poll RX with a short timeout so queued log lines drain promptly. */
+        if (s_uart_rx_ready &&
+            uart_read_bytes(UART_NUM_0, &ch, 1, pdMS_TO_TICKS(20)) == 1) {
+            if (ch == '\r' || ch == '\n') {
+                cmd[cmd_len] = '\0';
+                xm_console_handle_cmd(cmd);
+                cmd_len = 0;
+            }
+            else if (ch == 0x7f || ch == '\b') {
+                if (cmd_len > 0) {
+                    cmd_len--;
+                }
+            }
+            else if (cmd_len + 1 < sizeof(cmd)) {
+                cmd[cmd_len++] = (char)ch;
+            }
+        }
+        else {
+            vTaskDelay(pdMS_TO_TICKS(20));
+        }
+        while (s_log_q != NULL &&
+               xQueueReceive(s_log_q, &line, 0) == pdTRUE) {
+            xm_console_write_direct(line.buf, line.len);
+        }
+    }
+}
+
+static void xm_console_init(void)
+{
+    s_log_q = xQueueCreate(XM_LOG_QUEUE, sizeof(xm_log_line_t));
+    esp_log_set_vprintf(xm_console_vprintf);
+
+    /* UART0 RX for diagnostic commands. TX stays on the direct LL FIFO, so
+     * tx_buffer_size=0 leaves no driver TX interrupt to race with us. */
+    const esp_err_t err = uart_driver_install(UART_NUM_0, 256, 0, 0, NULL, 0);
+    if (err == ESP_OK || err == ESP_ERR_INVALID_STATE) {
+        s_uart_rx_ready = true;
+    }
+    else {
+        ESP_LOGW(TAG, "UART0 RX driver install failed: %s", esp_err_to_name(err));
+    }
+    if (xTaskCreatePinnedToCore(xm_console_task, "console", 4096,
+                                NULL, 2, NULL, 0) != pdPASS) {
+        ESP_LOGW(TAG, "console task create failed; direct FIFO only");
+    }
+}
+
 /* A silent freeze (RTC WDT, brownout, bus stall) leaves no runtime log, so
  * the reset reason is the only clue. Print it as the first line after the
  * non-blocking console is installed. */
@@ -302,9 +466,9 @@ void app_main(void)
 {
     ESP_LOGI(TAG, "Xiaomiao LVGL 9.5 dashboard boot");
 
-    /* Non-blocking console: a wedged UART must never freeze a task that
-     * logs (see xm_console_vprintf). Installed before any subsystem logs. */
-    esp_log_set_vprintf(xm_console_vprintf);
+    /* Non-blocking queued console + diagnostic commands (see xm_console_init).
+     * Installed before any subsystem logs. */
+    xm_console_init();
 
     const esp_reset_reason_t rr = esp_reset_reason();
     ESP_LOGW(TAG, "[BOOT] reset reason: %s (%d)",
@@ -337,6 +501,7 @@ void app_main(void)
     hw_lcd_init();
     hw_audio_init();
     hw_battery_init();
+    hw_battery_set_low_cb(xiaomiao_battery_low);
     bluetooth_audio_init();
     bluetooth_audio_set_avrc_cmd_cb(xiaomiao_avrc_cmd);
     bluetooth_audio_set_avrc_volume_cb(xiaomiao_avrc_volume);

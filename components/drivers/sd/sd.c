@@ -44,10 +44,21 @@ static const char *TAG = "hw_sd";
  * single transient SDSPI hiccup cannot eject a healthy card. */
 #define SD_POLL_RETRY_MS         1000
 #define SD_STATUS_FAIL_LIMIT     2
+/* Upper bound on how long hw_sd_unmount() waits for an in-flight FATFS sector
+ * read to finish after the pre-unmount callback (player_sd_release() normally
+ * already waited for the decode/scan handles). */
+#define SD_UNMOUNT_SETTLE_MS     500
 
 static sdmmc_card_t *s_sd_card;
 static void *s_sd_dma_buf;
 static bool s_mounted;
+/* Teardown gate (music_nano sdmmc_disk_deinit() pattern): flipped false BEFORE
+ * the pre-unmount callback and unmount, so no other task can start a new FATFS
+ * operation while handles are being closed. s_inflight counts sector calls
+ * that already passed the gate; unmount waits for it to reach zero. */
+static portMUX_TYPE s_sd_lock = portMUX_INITIALIZER_UNLOCKED;
+static volatile bool s_ready;
+static volatile uint32_t s_inflight;
 static char s_name[24];
 static uint32_t s_mb;
 static esp_err_t s_last_err = ESP_ERR_NOT_FOUND;
@@ -99,11 +110,53 @@ static void sd_attach_dma_buf(void)
              (unsigned)blocks);
 }
 
+static void sd_set_ready(bool ready)
+{
+    taskENTER_CRITICAL(&s_sd_lock);
+    s_ready = ready;
+    taskEXIT_CRITICAL(&s_sd_lock);
+}
+
+static uint32_t sd_inflight(void)
+{
+    taskENTER_CRITICAL(&s_sd_lock);
+    const uint32_t n = s_inflight;
+    taskEXIT_CRITICAL(&s_sd_lock);
+    return n;
+}
+
+bool hw_sd_is_ready(void)
+{
+    return s_ready;
+}
+
+bool hw_sd_io_enter(void)
+{
+    bool ok = false;
+    taskENTER_CRITICAL(&s_sd_lock);
+    if (s_ready && s_mounted) {
+        s_inflight++;
+        ok = true;
+    }
+    taskEXIT_CRITICAL(&s_sd_lock);
+    return ok;
+}
+
+void hw_sd_io_exit(void)
+{
+    taskENTER_CRITICAL(&s_sd_lock);
+    if (s_inflight > 0) {
+        s_inflight--;
+    }
+    taskEXIT_CRITICAL(&s_sd_lock);
+}
+
 void hw_sd_try_mount(void)
 {
     if (s_mounted) {
         return;
     }
+    sd_set_ready(false);
     s_last_try_tick = xTaskGetTickCount();
 
     sdmmc_host_t host = SDSPI_HOST_DEFAULT();
@@ -133,6 +186,7 @@ void hw_sd_try_mount(void)
                                          &s_sd_card);
     if (s_last_err == ESP_OK && s_sd_card) {
         s_mounted = true;
+        sd_set_ready(true);
         s_status_fails = 0;
         s_generation++;
         sd_attach_dma_buf();
@@ -164,12 +218,27 @@ void hw_sd_unmount(void)
     }
 
     ESP_LOGW(TAG, "SD card lost: releasing handles before unmount");
+    /* Close the gate FIRST so no decode/scan task can start a new fopen/fread
+     * while the pre-unmount callback is closing handles. */
+    sd_set_ready(false);
     if (s_pre_unmount_cb != NULL) {
         s_pre_unmount_cb();
+    }
+    /* Wait for in-flight sector calls that had already passed the gate. */
+    const TickType_t deadline =
+        xTaskGetTickCount() + pdMS_TO_TICKS(SD_UNMOUNT_SETTLE_MS);
+    while (sd_inflight() > 0 && xTaskGetTickCount() < deadline) {
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    const uint32_t left = sd_inflight();
+    if (left > 0) {
+        ESP_LOGW(TAG, "SD in-flight I/O did not drain (%u); unmounting anyway",
+                 (unsigned)left);
     }
 
     const esp_err_t err = esp_vfs_fat_sdcard_unmount("/sdcard", s_sd_card);
     s_mounted = false;
+    s_inflight = 0;                         /* new epoch starts clean */
     s_sd_card = NULL;                       /* freed by unmount */
     s_status_fails = 0;
     s_last_err = err;
@@ -192,13 +261,17 @@ void hw_sd_poll(void)
         /* sdmmc_get_status() is the only cheap "is the card still there"
          * probe available without a card-detect pin. Require two consecutive
          * failures before tearing down FATFS. */
-        if (sdmmc_get_status(s_sd_card) == ESP_OK) {
-            s_status_fails = 0;
-        }
-        else if (++s_status_fails >= SD_STATUS_FAIL_LIMIT) {
-            ESP_LOGW(TAG, "SD status probe failed %u times",
-                     (unsigned)s_status_fails);
-            hw_sd_unmount();
+        if (hw_sd_io_enter()) {
+            const esp_err_t probe = sdmmc_get_status(s_sd_card);
+            hw_sd_io_exit();
+            if (probe == ESP_OK) {
+                s_status_fails = 0;
+            }
+            else if (++s_status_fails >= SD_STATUS_FAIL_LIMIT) {
+                ESP_LOGW(TAG, "SD status probe failed %u times",
+                         (unsigned)s_status_fails);
+                hw_sd_unmount();
+            }
         }
         return;
     }

@@ -5,6 +5,7 @@
 #define LOG_LOCAL_LEVEL ESP_LOG_INFO    /* keep per-50-frame decode tracing out unless explicitly set to DEBUG at runtime */
 #include "player.h"
 #include "audio.h"
+#include "sd.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -233,6 +234,8 @@ typedef struct {
     uint32_t state;
     uint32_t beat_ms;
     uint32_t feeds;
+    uint32_t lvgl_beat;
+    uint32_t writer_beat;
 } player_snapshot_t;
 RTC_NOINIT_ATTR static player_snapshot_t s_snapshot;
 /* True while decode_loop() is running (including paused inside it). Lets
@@ -352,6 +355,14 @@ static volatile bool s_scan_busy;
 static volatile bool s_scan_pending;
 static TaskHandle_t s_scan_task;
 static TaskHandle_t s_watch_task;   /* decode-stall watchdog (see player_watch_task) */
+/* Task check-in counters for the RTC WDT feeder. mp3_watch is the ONLY task
+ * that feeds the RTC WDT, so if lvgl or the I2S writer hangs while mp3_watch
+ * still runs, the device never resets ("logs freeze, never recovers"). Each
+ * supervised task bumps its counter on every loop; the watchdog stops feeding
+ * RTC WDT when any active task goes stale, so the 30 s hardware backstop fires
+ * with a known reset reason and an RTC_NOINIT snapshot. */
+static volatile uint32_t s_lvgl_beat;
+#define WATCH_TASK_STUCK_MS 10000
 
 /* --- Random mode: Fisher-Yates shuffle bag -----------------------------
  * Random mode consumes a PRIVATE PERMUTATION of the playlist indices rather
@@ -627,7 +638,7 @@ static char s_src_name[MP3_NAME_LEN];
 
 static void player_load_folder(const char *root)
 {
-    if (s_sd_released) {
+    if (s_sd_released || !hw_sd_is_ready()) {
         return;                     /* never publish a half-walked list */
     }
     playlist_t *work = (s_playlist == &s_pl_a) ? &s_pl_b : &s_pl_a;
@@ -1265,10 +1276,14 @@ static bool open_track(void)
      * fopen()/MP3InitDecoder() started failing — the "单曲循环" failure. */
     close_track();
 
-    if (s_sd_released) {
+    if (s_sd_released || !hw_sd_is_ready()) {
         return false;               /* card is being unmounted */
     }
+    if (!hw_sd_io_enter()) {
+        return false;               /* teardown gate closed mid-open */
+    }
     s_src.fp = fopen(s_path, "rb");
+    hw_sd_io_exit();
     if (s_src.fp == NULL) {
         ESP_LOGE(TAG, "open %s failed", s_path);
         return false;
@@ -1502,8 +1517,16 @@ static bool seek_to_permille(uint32_t permille)
 static int src_read(void *out, int want)
 {
     for (;;) {
+        /* Gate the sector read against SD hotplug teardown: once the unmount
+         * gate closes, no new SDSPI transaction may start, and hw_sd_unmount()
+         * waits for the in-flight count to drain before unmounting FATFS. */
+        if (!hw_sd_io_enter()) {
+            return 0;
+        }
         const int got = (int)fread(out, 1, (size_t)want, s_src.fp);
-        if (got > 0 || !ferror(s_src.fp)) {
+        const bool err = (ferror(s_src.fp) != 0);
+        hw_sd_io_exit();
+        if (got > 0 || !err) {
             s_read_retries = 0;   /* progress (or clean EOF): streak cleared */
             return got;
         }
@@ -2296,18 +2319,59 @@ static void player_task(void *arg)
 static void player_watch_task(void *arg)
 {
     (void)arg;
+    uint32_t last_lvgl_beat = 0;
+    uint32_t last_writer_beat = 0;
+    uint32_t lvgl_stale_ms = 0;
+    uint32_t writer_stale_ms = 0;
+    bool stopped_feeding = false;
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(2000));
-        /* Feed the RTC watchdog (see main.c rtc_wdt_arm). This task never
-         * blocks on anything but the delay, so while the system is healthy
-         * the 30 s reset backstop can never trip; a total CPU freeze (PSRAM
-         * bus stall, SD hardware hang) stops the feed and auto-resets. */
-        rtc_wdt_feed();
+        /* Task check-in supervision (see s_lvgl_beat above). Unlike a total
+         * CPU freeze, a single hung task (lvgl or i2s_wr) leaves mp3_watch
+         * running and feeding RTC WDT forever. Detect that here and stop
+         * feeding so the 30 s RTC WDT hardware reset reports the failure
+         * instead of leaving a silent, unrecoverable device. */
+        const uint32_t lvgl_beat = s_lvgl_beat;
+        lvgl_stale_ms = (lvgl_beat == last_lvgl_beat)
+                        ? (lvgl_stale_ms + 2000) : 0;
+        last_lvgl_beat = lvgl_beat;
+
+        const uint32_t writer_beat = (uint32_t)hw_audio_writer_beat();
+        /* The writer is legitimately parked while paused / on BT route, so
+         * only supervise it while the speaker path is actively streaming. */
+        const bool writer_expected = hw_audio_is_playing();
+        writer_stale_ms = (writer_expected && writer_beat == last_writer_beat)
+                          ? (writer_stale_ms + 2000) : 0;
+        last_writer_beat = writer_beat;
+
+        if (lvgl_stale_ms >= WATCH_TASK_STUCK_MS ||
+            writer_stale_ms >= WATCH_TASK_STUCK_MS) {
+            if (!stopped_feeding) {
+                stopped_feeding = true;
+                ESP_DRAM_LOGE(TAG,
+                              "[WATCHDOG] task stuck: lvgl=%u ms writer=%u ms "
+                              "(stop feeding RTC WDT for forced reset)",
+                              (unsigned)lvgl_stale_ms,
+                              (unsigned)writer_stale_ms);
+            }
+            /* Deliberately skip rtc_wdt_feed() below: the 30 s RTC WDT
+             * backstop resets the chip with ESP_RST_WDT and prints the
+             * reset reason + s_snapshot on the next boot. */
+        }
+        else {
+            /* Feed the RTC watchdog (see main.c rtc_wdt_arm). This task never
+             * blocks on anything but the delay, so while the system is healthy
+             * the 30 s reset backstop can never trip; a total CPU freeze
+             * (PSRAM bus stall, SD hardware hang) stops the feed and resets. */
+            rtc_wdt_feed();
+        }
         /* Record the last known-good state. If the next boot finds this
          * snapshot with a PLAYING state, the freeze happened mid-track. */
-        s_snapshot.magic   = PLAYER_SNAPSHOT_MAGIC;
-        s_snapshot.state   = (uint32_t)s_state;
-        s_snapshot.beat_ms = s_decode_beat_ms;
+        s_snapshot.magic       = PLAYER_SNAPSHOT_MAGIC;
+        s_snapshot.state       = (uint32_t)s_state;
+        s_snapshot.beat_ms     = s_decode_beat_ms;
+        s_snapshot.lvgl_beat   = lvgl_beat;
+        s_snapshot.writer_beat = writer_beat;
         s_snapshot.feeds++;
         if (s_state != PLAYER_PLAYING || s_decode_beat_ms == 0) {
             continue;   /* nothing playing / no frame yet: nothing to watch */
@@ -2463,9 +2527,11 @@ void player_init(void)
      * means the previous run died mid-track without a clean stop. */
     if (s_snapshot.magic == PLAYER_SNAPSHOT_MAGIC) {
         ESP_LOGW(TAG, "[BOOT] previous run snapshot: state=%u decode_beat=%u ms, "
-                      "feeds=%u (a PLAYING state means a mid-track freeze)",
+                      "feeds=%u lvgl_beat=%u writer_beat=%u "
+                      "(a PLAYING state means a mid-track freeze)",
                  (unsigned)s_snapshot.state, (unsigned)s_snapshot.beat_ms,
-                 (unsigned)s_snapshot.feeds);
+                 (unsigned)s_snapshot.feeds, (unsigned)s_snapshot.lvgl_beat,
+                 (unsigned)s_snapshot.writer_beat);
     }
     s_state = PLAYER_IDLE;
     s_name[0] = '\0';
@@ -2533,6 +2599,22 @@ void player_init(void)
 bool player_watchdog_started(void)
 {
     return s_watch_task != NULL;
+}
+
+bool player_flash_write_allowed(void)
+{
+    return s_state != PLAYER_PLAYING;
+}
+
+void player_watch_lvgl_checkin(void)
+{
+    s_lvgl_beat++;
+}
+
+void player_watch_beats(uint32_t *lvgl_beat, uint32_t *writer_beat)
+{
+    if (lvgl_beat)   *lvgl_beat   = s_lvgl_beat;
+    if (writer_beat) *writer_beat = (uint32_t)hw_audio_writer_beat();
 }
 
 /* --- On-card playlist cache -------------------------------------------

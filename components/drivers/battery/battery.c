@@ -43,8 +43,19 @@ static const char *TAG = "hw_battery";
 #define BAT_WINDOW_SIZE         16              /* sliding-window depth (~4 s) */
 #define BAT_BURST_READS         16              /* back-to-back ADC reads per sample,
                                                    averaged to suppress ESP32 ADC noise */
-#define BAT_INVALID_PERCENT     0
+#define BAT_INVALID_PERCENT     HW_BATTERY_INVALID_PERCENT
 #define BAT_DEFAULT_VREF_MV     3300            /* used if eFuse not burnt */
+/* Sanity bounds on the divided pin voltage (100k/100k -> vbat/2): a 2.5..4.35 V
+ * pack gives 1250..2175 mV. Anything outside 800..2500 mV is an open/shorted
+ * divider or a floating ADC and must not be converted into a bogus 0 %/100 %. */
+#define BAT_PIN_MIN_MV          800
+#define BAT_PIN_MAX_MV          2500
+/* Sustained low-voltage protection, on the raw (uncompensated) pack voltage
+ * so real speaker-load sag is caught. 12 samples * 250 ms = 3 s debounce;
+ * 100 mV hysteresis prevents flapping at the boundary. */
+#define BAT_LOW_VOLTAGE_MV      3250
+#define BAT_LOW_RECOVER_MV      3350
+#define BAT_LOW_SAMPLES         12
 
 /* Display smoothing: asymmetric exponential moving average on the raw
  * percentage. The descent rate is deliberately slow so transient load sag
@@ -68,6 +79,9 @@ static float    s_voltage = 0.0f;
 static uint8_t  s_percent = BAT_INVALID_PERCENT;   /* raw mapped value */
 static uint8_t  s_percent_disp = BAT_INVALID_PERCENT; /* hysteresis-filtered for display */
 static bool     s_inited  = false;
+static uint8_t  s_low_streak;
+static bool     s_low_reported;
+static hw_battery_low_cb_t s_low_cb;
 
 /* I2S load handling. */
 /* Per-100%-volume load-compensation slope, in mV added to the pack voltage.
@@ -237,10 +251,14 @@ static void battery_sample_int(bool forced)
         return;
     }
 
-    /* Always sample: keep the window and raw percentage fresh. */
+    /* Always sample: keep the window and raw percentage fresh. On ADC failure
+     * or an implausible pin voltage, keep the last valid reading — never
+     * present a failed conversion as 0 % (music_nano returns -1, Pebby-Player
+     * treats 0 V as invalid for the same reason). */
     const int v_pin_mv = read_adc_burst_mv();
-    if (v_pin_mv < 0) {
-        ESP_LOGW(TAG, "adc burst read failed");
+    if (v_pin_mv < BAT_PIN_MIN_MV || v_pin_mv > BAT_PIN_MAX_MV) {
+        ESP_LOGW(TAG, "adc burst invalid: %d mV (keeping last reading)",
+                 v_pin_mv);
         return;
     }
 
@@ -251,7 +269,31 @@ static void battery_sample_int(bool forced)
     }
 
     const float v_pin_v = ((float)window_median()) / 1000.0f;
-    float vbat = v_pin_v * BAT_DIV_FACTOR;
+    const float vbat_raw = v_pin_v * BAT_DIV_FACTOR;
+    float vbat = vbat_raw;
+
+    /* Low-voltage protection uses the uncompensated pack voltage: load
+     * compensation exists only to keep the gauge steady, it must never mask
+     * a genuinely collapsing cell. Fire once per discharge episode, then
+     * re-arm only after the pack recovers above BAT_LOW_RECOVER_MV. */
+    if (vbat_raw < (float)BAT_LOW_VOLTAGE_MV / 1000.0f) {
+        if (s_low_streak < BAT_LOW_SAMPLES) {
+            s_low_streak++;
+        }
+    }
+    else if (vbat_raw > (float)BAT_LOW_RECOVER_MV / 1000.0f) {
+        s_low_streak = 0;
+        s_low_reported = false;
+    }
+    if (s_low_streak >= BAT_LOW_SAMPLES && !s_low_reported) {
+        s_low_reported = true;
+        ESP_DRAM_LOGE(TAG, "[BATT] low voltage %.2f V for %u s; stopping playback",
+                      vbat_raw,
+                      (unsigned)(BAT_LOW_SAMPLES * BAT_SAMPLE_PERIOD_MS / 1000));
+        if (s_low_cb != NULL) {
+            s_low_cb();
+        }
+    }
 
     /* Load compensation: the pack sags under speaker load, so add an offset
      * that scales with the current volume (proxy for load current). Only
@@ -377,6 +419,8 @@ void hw_battery_init(void)
     s_voltage = 0.0f;
     s_percent = BAT_INVALID_PERCENT;
     s_percent_disp = BAT_INVALID_PERCENT;
+    s_low_streak = 0;
+    s_low_reported = false;
     s_inited = true;
 
     /* Prime the window with one immediate sample, then poll periodically. */
@@ -408,6 +452,11 @@ float hw_battery_voltage(void)
 uint8_t hw_battery_percent(void)
 {
     return s_percent_disp;
+}
+
+void hw_battery_set_low_cb(hw_battery_low_cb_t cb)
+{
+    s_low_cb = cb;
 }
 
 

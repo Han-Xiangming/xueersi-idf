@@ -490,6 +490,11 @@ bool ui_marquee_step(ui_marquee_t *mq, char *out, size_t out_size,
     return true;
 }
 
+void ui_show_toast(const char *msg)
+{
+    set_action(msg);
+}
+
 void set_action(const char *msg)
 {
     /* Remember the row's current text before the toast takes it over. Only on
@@ -978,8 +983,8 @@ static void ui_refresh_battery(void)
     uint8_t pct = hw_battery_percent();
     float vbat = hw_battery_voltage();
 
-    /* Pre-sample: no data yet. */
-    if (pct == 0 && vbat <= 0.0f) {
+    /* Pre-sample / no valid ADC reading yet: show "--" instead of 0 %. */
+    if (pct == HW_BATTERY_INVALID_PERCENT || (pct == 0 && vbat <= 0.0f)) {
         if (s_bat_paint_key == 0x100) {
             return;                 /* already showing "--": nothing to do */
         }

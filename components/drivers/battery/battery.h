@@ -21,8 +21,14 @@ void hw_battery_init(void);
  * Before the first sample completes it returns 0.0f. */
 float hw_battery_voltage(void);
 
-/* Latest battery level as an integer 0..100 %.
- * Returns 0 before the first sample; 100 is clamped at BAT_V_FULL. */
+/* Sentinel returned by hw_battery_percent() when no valid ADC sample has
+ * ever been taken. 0 is a genuine "empty" reading, so it must not double as
+ * the "unknown" value — that used to display 0 % on an ADC failure. */
+#define HW_BATTERY_INVALID_PERCENT 255
+
+/* Latest battery level as an integer 0..100 %, or
+ * HW_BATTERY_INVALID_PERCENT before the first valid sample. A failed ADC
+ * burst keeps the last valid percentage instead of reporting 0 %. */
 uint8_t hw_battery_percent(void);
 
 /* Kick a single foreground sample and update the cached values.
@@ -52,3 +58,10 @@ void hw_battery_set_load_comp_mv(uint16_t comp_mv_per_100pct);
 uint16_t hw_battery_get_load_comp_mv(void);
 void hw_battery_set_freeze_while_playing(bool enable);
 bool hw_battery_get_freeze_while_playing(void);
+
+/* Called once when the uncompensated pack voltage stays below 3.25 V for
+ * 3 s (12 consecutive 250 ms samples). Registered by app_main so the driver
+ * stays independent of the player/UI components; the callback should stop
+ * playback and flush progress/settings before the cell drops below cut-off. */
+typedef void (*hw_battery_low_cb_t)(void);
+void hw_battery_set_low_cb(hw_battery_low_cb_t cb);

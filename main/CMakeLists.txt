@@ -6,7 +6,10 @@ idf_component_register(
                   bluetooth_audio
                   buttons
                   ebook
+                  ebook_progress
+                  esp_driver_uart
                   esp_hal_uart
+                  esp_system
                   fonts
                   lcd
                   lvgl

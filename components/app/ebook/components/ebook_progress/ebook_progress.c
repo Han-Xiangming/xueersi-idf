@@ -19,6 +19,7 @@
 #include "freertos/semphr.h"
 #include "nvs.h"
 #include "nvs_flash.h"
+#include "player.h"
 
 static const char *TAG = "ebook_prog";
 
@@ -41,6 +42,15 @@ static bool s_prog_loaded;               /* false until a load attempt ran */
 
 /* On-chip NVS mirror handle (lazy open). */
 static nvs_handle_t s_nvs_h = 0;
+
+/* Deferred NVS commits while audio is playing (see player_flash_write_allowed).
+ * An NVS commit calls spi_flash, which disables both cores' caches and can
+ * stall PSRAM/SDSPI traffic mid-stream. Instead of blocking or dropping the
+ * update, keep the latest snapshot / clear request and commit it as soon as
+ * playback stops (polled by ebook_progress_flush_pending()). */
+static eb_snap_t s_pending_snap;
+static volatile bool s_mirror_pending;
+static volatile bool s_clear_pending;
 
 /* v1 table, loaded on demand for one-time migration into v2. */
 static eb_v1_t s_v1[EBOOK_PROG_MAX] EXT_RAM_BSS_ATTR;
@@ -321,7 +331,9 @@ static bool nvs_mirror_ensure(void)
  * the mirror always tracks the latest position — and, crucially, it is also
  * written when the card write fails, acting as the "pending补写" copy that
  * survives an SD removal or corruption until the card is available again. */
-static void nvs_mirror_save(const eb_snap_t *snap)
+/* Actual NVS mirror write. Caller holds s_prog_mux and flash writes are
+ * allowed (player_flash_write_allowed() == true). */
+static void nvs_mirror_save_now(const eb_snap_t *snap)
 {
     if (snap->fp == 0 || !nvs_mirror_ensure()) {
         return;
@@ -337,6 +349,22 @@ static void nvs_mirror_save(const eb_snap_t *snap)
     if (nvs_set_blob(s_nvs_h, EBOOK_NVS_MIRROR, &m, sizeof(m)) == ESP_OK) {
         nvs_commit(s_nvs_h);
     }
+    s_mirror_pending = false;
+}
+
+static void nvs_mirror_save(const eb_snap_t *snap)
+{
+    if (snap->fp == 0) {
+        return;
+    }
+    if (!player_flash_write_allowed()) {
+        /* Defer instead of writing flash during playback. */
+        s_pending_snap = *snap;
+        s_mirror_pending = true;
+        s_clear_pending = false;
+        return;
+    }
+    nvs_mirror_save_now(snap);
 }
 
 /* Load the NVS mirror into a slot-shaped struct for restore_position().
@@ -530,9 +558,44 @@ void ebook_prog_clear_all(void)
     s_v1_loaded = true;
     s_v1_count = 0;
     xSemaphoreGiveRecursive(s_prog_mux);
+    if (!player_flash_write_allowed()) {
+        s_clear_pending = true;
+        s_mirror_pending = false;
+        ESP_LOGI(TAG, "cleared all (v2 + v1); NVS mirror deferred until playback stops");
+        return;
+    }
     if (nvs_mirror_ensure()) {
         nvs_erase_key(s_nvs_h, EBOOK_NVS_MIRROR);
         nvs_commit(s_nvs_h);
     }
+    s_clear_pending = false;
+    s_mirror_pending = false;
     ESP_LOGI(TAG, "cleared all (v2 + v1 + NVS mirror)");
+}
+
+bool ebook_progress_flush_pending(void)
+{
+    if (!player_flash_write_allowed() || s_prog_mux == NULL) {
+        return false;
+    }
+    if (!s_clear_pending && !s_mirror_pending) {
+        return false;
+    }
+    const bool do_clear = s_clear_pending;
+    xSemaphoreTakeRecursive(s_prog_mux, portMAX_DELAY);
+    /* Re-check under the mutex: a concurrent save may have refreshed the
+     * pending snapshot between our read and lock acquisition. */
+    if (do_clear) {
+        if (nvs_mirror_ensure()) {
+            nvs_erase_key(s_nvs_h, EBOOK_NVS_MIRROR);
+            nvs_commit(s_nvs_h);
+        }
+        s_clear_pending = false;
+        s_mirror_pending = false;
+    }
+    else if (s_mirror_pending) {
+        nvs_mirror_save_now(&s_pending_snap);
+    }
+    xSemaphoreGiveRecursive(s_prog_mux);
+    return true;
 }

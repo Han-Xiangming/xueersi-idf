@@ -25,6 +25,7 @@
 #define UI_STR_RESTORE    "按A还原"
 #define UI_STR_RESCANNING "刷新中..."   /* was 重建中... */
 #define UI_STR_RESETTING  "重置中..."
+#define UI_STR_STOP_FIRST "请先停止播放"
 #define UI_STR_CLEAR_A    "按A清除"
 #define UI_STR_CLEARED    "已清除进度"
 #define UI_STR_SET_REPEAT "循环模式"   /* settings row: 列表/单曲/随机 */

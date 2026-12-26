@@ -139,6 +139,11 @@ bool ebook_prog_mirror_load(eb_slot_t *out);
  * (returns false) when fp is 0 or the path is empty. */
 bool ebook_prog_save(const eb_snap_t *snap);
 
+/* Commit any NVS mirror / clear operation deferred while audio was playing.
+ * No-op when nothing is pending or playback is still active; safe to poll
+ * every UI loop. Returns true when a deferred write was performed. */
+bool ebook_progress_flush_pending(void);
+
 /* v1 migration helpers (read-only over the legacy .progress file). */
 bool ebook_prog_v1_lookup(const char *path, size_t size, uint32_t *off);
 void ebook_prog_v1_drop(const char *path);
