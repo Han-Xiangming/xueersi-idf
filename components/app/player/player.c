@@ -3061,6 +3061,14 @@ void player_play(const char *path)
     if (!s_in_decode_loop) {
         s_stop_req = true;          /* ask any current decode to stop */
     }
+    /* 停止后再播放时进度条会先跳到上一首的位置再回 0：s_state 在下面立即
+     * 变为 PLAYING，UI 马上恢复轮询 player_progress()，而进度计数器还留着
+     * 上一首的终值，要等解码任务异步跑完 open_track() 才清零。在状态翻转
+     * 前就地清零，让新曲目打开前一律显示 0:00（open_track() 的清零保留，
+     * 两条路径互为兜底）。 */
+    s_played_samples = 0;
+    s_locked_rate = 0;
+    s_total_frames = 0;
     s_state = PLAYER_PLAYING;
     if (s_task != NULL) {
         xTaskNotifyGive(s_task);
