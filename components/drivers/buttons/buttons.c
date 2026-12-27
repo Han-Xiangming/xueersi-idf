@@ -8,6 +8,8 @@
 #include "driver/gpio.h"
 #include "lvgl.h"
 
+#include <string.h>
+
 typedef struct {
     gpio_num_t gpio;
     uint32_t key;
@@ -28,8 +30,42 @@ static const board_button_t s_buttons[] = {
     {GPIO_NUM_33, LV_KEY_MEDIA_PANEL, "MENU", 0},  /* Menu: playback panel */
 };
 
+/* START+MENU soft-reboot combo. The scan loop in hw_buttons_read only ever
+ * reports the first pressed button in s_buttons order (START before MENU),
+ * so a combo can never be seen through LVGL key events; instead both GPIOs
+ * are probed directly on every poll. While the combo is debounced-held,
+ * ordinary key reporting is suppressed (LVGL sees a released keypad), so
+ * pages never observe the keys that make up the combo. After the combo
+ * breaks, keys stay suppressed until BOTH physical buttons are released,
+ * so the MENU that is still held cannot toggle the playback panel. */
+
+static hw_buttons_combo_cb_t s_combo_cb = NULL;
+/* s_buttons indices of the two combo keys, resolved by name in init. */
+static int s_combo_start_i = -1;
+static int s_combo_menu_i = -1;
+
+void hw_buttons_set_combo_cb(hw_buttons_combo_cb_t cb)
+{
+    s_combo_cb = cb;
+}
+
+static bool combo_pin_active(int i)
+{
+    return i >= 0 &&
+           gpio_get_level(s_buttons[i].gpio) == s_buttons[i].active_level;
+}
+
 void hw_buttons_init(void)
 {
+    for (size_t i = 0; i < sizeof(s_buttons) / sizeof(s_buttons[0]); ++i) {
+        if (strcmp(s_buttons[i].name, "START") == 0) {
+            s_combo_start_i = (int)i;
+        }
+        else if (strcmp(s_buttons[i].name, "MENU") == 0) {
+            s_combo_menu_i = (int)i;
+        }
+    }
+
     uint64_t pin_mask = 0;
     uint64_t pullup_mask = 0;
     uint64_t pulldown_mask = 0;
@@ -116,8 +152,59 @@ void hw_buttons_read(lv_indev_t *indev, lv_indev_data_t *data)
     static uint32_t last_key = LV_KEY_ENTER;
     static int single_shot_hold_index = -1;
 
-    int raw_index = -1;
+    /* START+MENU combo state (see block comment above hw_buttons_set_combo_cb). */
+    static bool combo_raw = false;
+    static bool combo_stable = false;
+    static uint32_t combo_changed_ms = 0;
+    static bool combo_fired = false;
+    static bool combo_latched = false;
+
     const uint32_t now_ms = lv_tick_get();
+
+    const bool combo_a = combo_pin_active(s_combo_start_i);
+    const bool combo_b = combo_pin_active(s_combo_menu_i);
+    const bool raw_both = combo_a && combo_b;
+    if (raw_both != combo_raw) {
+        combo_raw = raw_both;
+        combo_changed_ms = now_ms;
+    }
+    if (lv_tick_elaps(combo_changed_ms) >= BUTTON_DEBOUNCE_MS) {
+        combo_stable = combo_raw;
+    }
+
+    if (combo_stable) {
+        /* Both combo keys debounced-held: silence the keypad and arm the
+         * callback once the hold threshold is reached. */
+        combo_latched = true;
+        s_held_key = 0;
+        single_shot_hold_index = -1;
+        data->state = LV_INDEV_STATE_RELEASED;
+        data->key = last_key;
+        if (!combo_fired && s_combo_cb != NULL &&
+            lv_tick_elaps(combo_changed_ms) >= BUTTON_COMBO_HOLD_MS) {
+            combo_fired = true;
+            s_combo_cb();
+        }
+        return;
+    }
+    if (combo_latched) {
+        if (combo_a || combo_b) {
+            /* Combo broke but at least one of the two keys is still down:
+             * keep suppressing so the held MENU cannot reach the UI. */
+            s_held_key = 0;
+            single_shot_hold_index = -1;
+            data->state = LV_INDEV_STATE_RELEASED;
+            data->key = last_key;
+            return;
+        }
+        /* Both released: re-enable ordinary key reporting. */
+        combo_latched = false;
+        combo_fired = false;
+        stable_index = -1;
+        last_raw_index = -1;
+    }
+
+    int raw_index = -1;
 
     for (size_t i = 0; i < sizeof(s_buttons) / sizeof(s_buttons[0]); ++i) {
         if (gpio_get_level(s_buttons[i].gpio) == s_buttons[i].active_level) {

@@ -248,6 +248,19 @@ static void xiaomiao_battery_low(void)
     s_battery_low_pending = true;
 }
 
+/* START+MENU held 2 s (fired by the buttons driver on the LVGL task): save
+ * everything that matters and soft-reboot without touching the power switch. */
+static void xiaomiao_reboot_combo(void)
+{
+    ESP_LOGW(TAG, "[REBOOT] START+MENU long-press: saving state, restarting");
+    /* Stop first so the playback Flash-write gate opens before any commit. */
+    player_stop();
+    ebook_progress_flush();
+    ebook_progress_flush_pending();
+    ui_settings_flush_force();
+    esp_restart();
+}
+
 static void xiaomiao_handle_battery_low(void)
 {
     s_battery_low_pending = false;
@@ -498,6 +511,7 @@ void app_main(void)
     }
 
     hw_buttons_init();
+    hw_buttons_set_combo_cb(xiaomiao_reboot_combo);
     hw_lcd_init();
     hw_audio_init();
     hw_battery_init();

@@ -1102,6 +1102,11 @@ void ui_refresh(void)
      * floating panel is open (like the other marquees, no full repaint). */
     ui_player_panel_marquee();
 
+    /* Resolve a pending ←→ on the player page (quick release = track skip,
+     * long hold = continuous seek). Runs on every page on purpose: it clears
+     * its own state as soon as the player page is no longer current. */
+    ui_player_lr_tick();
+
     if (ui_nav_in_menu()) {
         /* Menu is event-driven, but keep the battery gauge and the playback
          * panel live on every tick. */

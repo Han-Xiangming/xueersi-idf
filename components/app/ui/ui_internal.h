@@ -119,6 +119,7 @@ typedef struct {
     ui_list_t pl_list;
     lv_obj_t *pl_prog;       /* player status row: track-name marquee (left) */
     lv_obj_t *pl_prog_time;  /* player status row: elapsed/duration (right) */
+    lv_obj_t *pl_bar;        /* 4px playback-position bar under the status row */
 
     ui_list_t bt_list;
     lv_obj_t *bt_status;
@@ -223,6 +224,7 @@ void ui_refresh_player(void);
 void ui_player_action(void);
 void ui_player_adjust(int step);
 void ui_player_lr(int dir);
+void ui_player_lr_tick(void);           /* resolves the ←→ pending skip / seek */
 void ui_player_select(void);             /* Select: cycle repeat mode */
 /* B: returns true when the page handled it internally (view step, stop),
  * false when the caller should pop the navigation stack. */

@@ -97,6 +97,29 @@ static bool s_prog_playing = false;
 static int s_paint_mp3_sel  = -1;
 static int s_paint_mp3_top  = -1;
 
+/* ←→ long-press seek while a track is loaded (industry-standard tap=skip /
+ * hold=scrub pattern). A press no longer skips immediately: the first LVGL
+ * key event only records a pending direction; ui_player_lr_tick() (16 ms UI
+ * tick) resolves it — release before UI_LR_SEEK_ENTER_MS = track skip as
+ * before, hold past the threshold = continuous seek with accelerating steps
+ * (5 s → 10 s → 30 s, interval 110 → 70 → 40 ms). The pending target is
+ * accumulated locally like the panel's seek mode: player_seek() posts to the
+ * decode task and lands at the next frame boundary, so player_progress()
+ * would still report the OLD position while the seek is in flight. */
+#define UI_LR_SEEK_ENTER_MS  450   /* hold this long to enter seek mode */
+static int8_t   s_lr_pending_dir;    /* 0 = none, ±1 while awaiting resolution */
+static uint32_t s_lr_press_ms;
+static bool     s_lr_seek_mode;
+static int8_t   s_lr_seek_dir;
+static uint16_t s_lr_seek_pm;        /* pending target, 0..1000 permille */
+static uint32_t s_lr_seek_dur;       /* duration snapshot for ±s → permille */
+static uint32_t s_lr_seek_gen;       /* song generation when seek started */
+static uint32_t s_lr_seek_start_ms;
+static uint32_t s_lr_seek_last_ms;
+/* Progress-bar paint shadow: the bar is only written when the permille moves,
+ * same pattern as the panel bar's s_panel_prog_painted. */
+static int s_lr_bar_painted = -1;
+
 /* Switch the status row between the idle layout (one full-width centered
  * message) and the playing layout (left name column + right time column). */
 static void ui_prog_layout(bool playing)
@@ -126,6 +149,13 @@ static void ui_pl_prog(const char *text)
 {
     ui_prog_layout(false);
     ui_theme_text_set(s_ui.pl_prog, text);
+    /* Idle: the position bar has nothing to show — hide it and drop the
+     * paint shadow so the next playback starts with a clean first paint. */
+    if (s_ui.pl_bar != NULL &&
+        !lv_obj_has_flag(s_ui.pl_bar, LV_OBJ_FLAG_HIDDEN)) {
+        lv_obj_add_flag(s_ui.pl_bar, LV_OBJ_FLAG_HIDDEN);
+        s_lr_bar_painted = -1;
+    }
 }
 
 /* UI source-picker root: the user picks a music source from the FOLDERS
@@ -246,8 +276,13 @@ void ui_build_player(lv_obj_t *page)
     }
     ui_discover_sources();
 
-    /* 6 shared list rows: the source picker and the track list reuse them. */
-    ui_list_create(&s_ui.pl_list, page, UI_LIST_ROWS, UI_LIST_FIRST_Y, UI_ROW_H_LIST);
+    /* 6 shared list rows: the source picker and the track list reuse them.
+     * Row pitch is 1px tighter than the other pages (25 vs 26): the 30px
+     * font line box makes the last row's ink reach ~y=190 with pitch 26,
+     * which would collide with the y=188 progress bar below. 25px keeps
+     * six rows, ends the last row's ink at ~y=185 and frees the band. */
+    ui_list_create(&s_ui.pl_list, page, UI_LIST_ROWS, UI_LIST_FIRST_Y,
+                   UI_ROW_H_LIST - 1);
 
     /* Status row (y=196): the track name on the left (marquee, may scroll)
      * and the elapsed/duration readout right-aligned on the right. They are
@@ -267,6 +302,22 @@ void ui_build_player(lv_obj_t *page)
                                           196, PROG_TIME_W, UI_COLOR_TEXT_DIM,
                                           LV_TEXT_ALIGN_RIGHT);
     lv_obj_add_flag(s_ui.pl_prog_time, LV_OBJ_FLAG_HIDDEN);
+    /* 4px playback-position bar in the band between the list bottom (last
+     * row ink ends ~y=185 with the 25px player-page row pitch) and the
+     * status row (ink starts ~y=200). Both neighbours' 30px font line boxes
+     * eat into their nominal boxes, so this is the only clean band on the
+     * page. Hidden while idle, shown and fed from ui_player_prog_marquee()
+     * while a track is loaded. Same accent/line tokens as the panel bar. */
+    s_ui.pl_bar = lv_bar_create(page);
+    lv_obj_set_pos(s_ui.pl_bar, UI_PAGE_MARGIN, 188);
+    lv_obj_set_size(s_ui.pl_bar, UI_TEXT_W, 4);
+    lv_bar_set_range(s_ui.pl_bar, 0, 1000);   /* player_progress permille */
+    lv_bar_set_value(s_ui.pl_bar, 0, LV_ANIM_OFF);
+    lv_obj_set_style_radius(s_ui.pl_bar, 2, 0);
+    lv_obj_set_style_bg_color(s_ui.pl_bar, lv_color_hex(UI_COLOR_LINE), 0);
+    lv_obj_set_style_bg_color(s_ui.pl_bar, lv_color_hex(UI_COLOR_ACCENT), LV_PART_INDICATOR);
+    lv_obj_set_style_radius(s_ui.pl_bar, 2, LV_PART_INDICATOR);
+    lv_obj_add_flag(s_ui.pl_bar, LV_OBJ_FLAG_HIDDEN);
     s_ui.hint = ui_theme_label(page, UI_STR_HINT_NAV, UI_LEGEND_Y, UI_COLOR_TEXT_DIM, LV_TEXT_ALIGN_CENTER);
 }
 
@@ -850,9 +901,17 @@ void ui_player_prog_marquee(void)
     ui_theme_text_set(s_ui.pl_prog, prog);
 
     /* Right column: elapsed / duration. */
+    uint16_t pm = 0;
     uint32_t elapsed = 0;
     uint32_t duration = 0;
-    player_progress(NULL, &elapsed, &duration);
+    player_progress(&pm, &elapsed, &duration);
+    if (s_lr_seek_mode) {
+        /* Long-press ←→ seek in flight: show the pending target, not the
+         * decoded position — the posted seek lands at the next frame. */
+        pm = s_lr_seek_pm;
+        elapsed = (duration > 0)
+                    ? (uint32_t)(((uint64_t)duration * pm) / 1000) : elapsed;
+    }
     char tbuf[24];
     if (duration > 0) {
         snprintf(tbuf, sizeof(tbuf), "%u:%02u/%u:%02u",
@@ -865,6 +924,19 @@ void ui_player_prog_marquee(void)
                  (unsigned)(elapsed / 60), (unsigned)(elapsed % 60));
     }
     ui_theme_text_set(s_ui.pl_prog_time, tbuf);
+
+    /* Playback-position bar under the status row. Written only when the
+     * permille moves, so a paused track keeps the SPI bus idle. */
+    if (s_ui.pl_bar != NULL) {
+        if (lv_obj_has_flag(s_ui.pl_bar, LV_OBJ_FLAG_HIDDEN)) {
+            lv_obj_clear_flag(s_ui.pl_bar, LV_OBJ_FLAG_HIDDEN);
+            s_lr_bar_painted = -1;   /* force the first paint after showing */
+        }
+        if ((int)pm != s_lr_bar_painted) {
+            lv_bar_set_value(s_ui.pl_bar, pm, LV_ANIM_OFF);
+            s_lr_bar_painted = pm;
+        }
+    }
 }
 
 /* Selected track row marquee (long filename scrolls). */
@@ -1131,12 +1203,16 @@ void ui_player_lr(int dir)
             set_action(player_scan_busy() ? "扫描中..." : "无MP3文件");
         }
         else if (player_state() != PLAYER_IDLE) {
-            /* Switch tracks while playing/paused: the player owns the index
-             * math (wraps at the list ends, relative to the loaded track) and
-             * starts the new track immediately. */
-            int next = (dir < 0) ? player_prev() : player_next();
-            s_mp3_sel = next;
-            set_action(dir < 0 ? "上一首" : "下一首");
+            /* Playing/paused: do NOT skip on the key event itself. The driver
+             * auto-repeats ←→ while held, so the event only records a pending
+             * direction; ui_player_lr_tick() turns it into a skip on a quick
+             * release, or into continuous seek on a long hold. Repeats are
+             * swallowed while a direction is pending or a seek is running. */
+            if (s_lr_pending_dir == 0 && !s_lr_seek_mode) {
+                s_lr_pending_dir = (dir < 0) ? -1 : 1;
+                s_lr_press_ms = lv_tick_get();
+            }
+            return;
         }
         else {
             /* Idle: just move the cursor, like up/down does. */
@@ -1146,6 +1222,138 @@ void ui_player_lr(int dir)
         ui_refresh();
         return;
     }
+}
+
+/* ------------------------------------------------------------------ */
+/* ←→ long-press seek (player page, track loaded)                      */
+/* ------------------------------------------------------------------ */
+
+static void lr_pending_clear(void)
+{
+    s_lr_pending_dir = 0;
+}
+
+/* Drop both the pending press and an armed seek. Called when playback stops,
+ * the page goes away, or the track changes underneath the seek. */
+static void lr_reset(void)
+{
+    lr_pending_clear();
+    if (s_lr_seek_mode) {
+        s_lr_seek_mode = false;
+        /* Restore the page hint; the next repaint would do this too, but an
+         * explicit set keeps the row correct even with no repaint queued. */
+        ui_set_hint((player_state() == PLAYER_PAUSED) ? UI_STR_HINT_SEEK_PAUSE
+                                                      : UI_STR_HINT_SEEK_PLAY);
+        ui_mark_dirty();
+    }
+}
+
+/* One seek step: advance the local target by step_s seconds (falling back to
+ * 5% permille steps when the duration is unknown), clamp, post the seek and
+ * repaint so the bar/time show the target. */
+static void lr_seek_nudge_s(int step_s)
+{
+    uint32_t step = 50;   /* 5% fallback when the duration is unknown */
+    if (s_lr_seek_dur > 0) {
+        step = ((uint32_t)step_s * 1000u + s_lr_seek_dur / 2) / s_lr_seek_dur;
+        if (step == 0) {
+            step = 1;
+        }
+    }
+    int target = (int)s_lr_seek_pm + s_lr_seek_dir * (int)step;
+    if (target < 0) {
+        target = 0;
+    }
+    else if (target > 1000) {
+        target = 1000;
+    }
+    s_lr_seek_pm = (uint16_t)target;
+    player_seek(s_lr_seek_pm);
+    ui_mark_dirty();
+}
+
+/* Enter continuous seek from a held ←→: snapshot position/duration/song so
+ * the pending target can be accumulated locally and aborted on a track
+ * switch, then take the first step right away (no dead time after the
+ * threshold). */
+static void lr_seek_enter(void)
+{
+    uint16_t pm = 0;
+    uint32_t dur = 0;
+    player_progress(&pm, NULL, &dur);
+    player_song_snapshot(NULL, NULL, NULL, &s_lr_seek_gen);
+    s_lr_seek_mode = true;
+    s_lr_seek_dir = s_lr_pending_dir;
+    s_lr_seek_pm = pm;
+    s_lr_seek_dur = dur;
+    s_lr_seek_start_ms = lv_tick_get();
+    s_lr_seek_last_ms = s_lr_seek_start_ms;
+    lr_pending_clear();
+    ui_set_hint("长按快进/快退  松手停止");
+    lr_seek_nudge_s(5);   /* first nudge lands immediately */
+}
+
+/* Resolve the pending ←→ / drive the running seek. Called once per UI tick
+ * (16 ms) right after the marquees. */
+void ui_player_lr_tick(void)
+{
+    /* Page gone or back on the source picker: nothing to hold on to. */
+    if (ui_nav_current() != UI_PAGE_PLAYER || s_pv != PV_LIST) {
+        lr_reset();
+        return;
+    }
+    if (player_state() == PLAYER_IDLE) {
+        lr_reset();   /* track stopped/ended under the hold */
+        return;
+    }
+    if (s_lr_seek_mode) {
+        /* Track switched while seeking (EOF auto-advance, remote control):
+         * the accumulated permille belonged to the old song. */
+        uint32_t gen = 0;
+        player_song_snapshot(NULL, NULL, NULL, &gen);
+        if (gen != s_lr_seek_gen) {
+            lr_reset();
+            return;
+        }
+        const uint32_t key = (s_lr_seek_dir < 0) ? LV_KEY_LEFT : LV_KEY_RIGHT;
+        if (!hw_button_is_held(key)) {
+            lr_reset();   /* released: the last posted target stays */
+            return;
+        }
+        /* Acceleration: same spirit as the read page's repeat page-turn
+         * (110 ms ramping down) plus a growing step (5 s → 10 s → 30 s). */
+        const uint32_t held_ms = lv_tick_elaps(s_lr_seek_start_ms);
+        const uint32_t interval = (held_ms < 600) ? 110
+                                : (held_ms < 1500) ? 70 : 40;
+        if (lv_tick_elaps(s_lr_seek_last_ms) >= interval) {
+            s_lr_seek_last_ms = lv_tick_get();
+            if (held_ms >= 2000) {
+                lr_seek_nudge_s(30);
+            } else if (held_ms >= 1000) {
+                lr_seek_nudge_s(10);
+            } else {
+                lr_seek_nudge_s(5);
+            }
+        }
+        return;
+    }
+    if (s_lr_pending_dir == 0) {
+        return;
+    }
+    const uint32_t key = (s_lr_pending_dir < 0) ? LV_KEY_LEFT : LV_KEY_RIGHT;
+    if (hw_button_is_held(key)) {
+        if (lv_tick_elaps(s_lr_press_ms) >= UI_LR_SEEK_ENTER_MS) {
+            lr_seek_enter();
+        }
+        return;   /* still within the skip window: keep waiting */
+    }
+    /* Released quickly: a plain track skip, exactly like the old behaviour. */
+    const int dir = s_lr_pending_dir;
+    lr_pending_clear();
+    const int next = (dir < 0) ? player_prev() : player_next();
+    s_mp3_sel = next;
+    set_action(dir < 0 ? "上一首" : "下一首");
+    ui_refresh();
 }
 
 /* Select: cycle the repeat mode. No toast 鈥?the mode is already shown in
