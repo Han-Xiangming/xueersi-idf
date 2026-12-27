@@ -293,6 +293,8 @@ static uint32_t s_gapless_head_total;      /* initial head skip (for tail-limit 
 static uint8_t  s_xing_toc[100];           /* time% -> byte-fraction map for seeking */
 static long     s_data_offset;             /* byte offset of the first audio frame */
 static volatile bool     s_seek_req;       /* UI writes, decode task consumes */
+static volatile uint32_t s_seek_seq_req;   /* ++ per posted seek (UI task) */
+static volatile uint32_t s_seek_seq_done;  /* == req once applied (decode) */
 static volatile uint32_t s_seek_permille;  /* target position, 0..1000 */
 
 static int16_t s_pcm[MP3_PCM_MAX];
@@ -2125,6 +2127,10 @@ static void decode_loop(void)
                     if (!seek_to_permille(target)) {
                         ESP_LOGE(TAG, "seek %u/1000 failed", (unsigned)target);
                     }
+                    /* Mark the seek applied AFTER seek_to_permille() so the
+                     * counters already reflect the new position when the UI
+                     * stops pinning the target display (player_seek_pending). */
+                    s_seek_seq_done = s_seek_seq_req;
                     continue;   /* next iteration decodes from the new position */
                 }
                 if (!decode_frame(&rate_set)) {
@@ -2941,9 +2947,18 @@ void player_seek(uint16_t permille)
     }
     s_seek_permille = permille;
     s_seek_req = true;
+    s_seek_seq_req++;
     if (s_task != NULL) {
         xTaskNotifyGive(s_task);
     }
+}
+
+bool player_seek_pending(void)
+{
+    /* True between the UI posting a seek and the decode task applying it at
+     * a frame boundary. 32-bit wraps line up (~4 billion seeks apart), and a
+     * wrap only flips the result for one window — harmless for display. */
+    return s_seek_seq_req != s_seek_seq_done;
 }
 
 void player_progress(uint16_t *permille, uint32_t *elapsed_sec,

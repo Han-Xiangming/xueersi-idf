@@ -258,6 +258,13 @@ void player_progress(uint16_t *permille, uint32_t *elapsed_sec,
  * API for a future progress bar / ±10 s keys. */
 void player_seek(uint16_t permille);
 
+/* True while a posted seek has not yet been applied by the decode task.
+ * While PAUSED the decode task parks in its wait loop without consuming the
+ * request, so a seek legitimately stays pending until playback resumes.
+ * The UI uses this to keep showing the seek target instead of the stale
+ * decoded position during the landing window. */
+bool player_seek_pending(void);
+
 /* Start/restart playback. `path` is treated as an absolute path if it starts
  * with '/', otherwise it is resolved under PLAYER_ROOT (legacy basename use).
  * Passing player_scan_path(i) is the normal, source-agnostic way to play. */

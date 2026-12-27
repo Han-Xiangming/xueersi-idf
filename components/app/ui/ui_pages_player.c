@@ -102,10 +102,13 @@ static int s_paint_mp3_top  = -1;
  * key event only records a pending direction; ui_player_lr_tick() (16 ms UI
  * tick) resolves it — release before UI_LR_SEEK_ENTER_MS = track skip as
  * before, hold past the threshold = continuous seek with accelerating steps
- * (5 s → 10 s → 30 s, interval 110 → 70 → 40 ms). The pending target is
- * accumulated locally like the panel's seek mode: player_seek() posts to the
+ * (5 s → 10 s → 30 s, interval 110 → 70 → 40 ms). The target is accumulated
+ * locally ONLY (deferred commit, the mobile-player convention): the hold
+ * never posts a seek, so audio plays through the old position undisturbed;
+ * releasing commits player_seek() once at the final target. Committing on
+ * release also sidesteps the read-back problem: player_seek() posts to the
  * decode task and lands at the next frame boundary, so player_progress()
- * would still report the OLD position while the seek is in flight. */
+ * would still report the OLD position while a seek is in flight. */
 #define UI_LR_SEEK_ENTER_MS  450   /* hold this long to enter seek mode */
 static int8_t   s_lr_pending_dir;    /* 0 = none, ±1 while awaiting resolution */
 static uint32_t s_lr_press_ms;
@@ -116,6 +119,12 @@ static uint32_t s_lr_seek_dur;       /* duration snapshot for ±s → permille *
 static uint32_t s_lr_seek_gen;       /* song generation when seek started */
 static uint32_t s_lr_seek_start_ms;
 static uint32_t s_lr_seek_last_ms;
+/* Post-release pin: after the committed seek, keep painting s_lr_seek_pm
+ * until the decode task applies it (player_seek_pending()). Without the pin
+ * the bar/time fall back to the stale decoded position for the landing
+ * window and visibly jump — worst on a backward seek, where the old
+ * position sits ahead of the target. */
+static bool     s_lr_commit_pin;
 /* Progress-bar paint shadow: the bar is only written when the permille moves,
  * same pattern as the panel bar's s_panel_prog_painted. */
 static int s_lr_bar_painted = -1;
@@ -905,9 +914,10 @@ void ui_player_prog_marquee(void)
     uint32_t elapsed = 0;
     uint32_t duration = 0;
     player_progress(&pm, &elapsed, &duration);
-    if (s_lr_seek_mode) {
-        /* Long-press ←→ seek in flight: show the pending target, not the
-         * decoded position — the posted seek lands at the next frame. */
+    if (s_lr_seek_mode || s_lr_commit_pin) {
+        /* Seek in flight (hold or post-release landing window): show the
+         * pending target, not the decoded position — the posted seek only
+         * becomes visible once the decode task applies it. */
         pm = s_lr_seek_pm;
         elapsed = (duration > 0)
                     ? (uint32_t)(((uint64_t)duration * pm) / 1000) : elapsed;
@@ -1238,6 +1248,7 @@ static void lr_pending_clear(void)
 static void lr_reset(void)
 {
     lr_pending_clear();
+    s_lr_commit_pin = false;
     if (s_lr_seek_mode) {
         s_lr_seek_mode = false;
         /* Restore the page hint; the next repaint would do this too, but an
@@ -1249,8 +1260,9 @@ static void lr_reset(void)
 }
 
 /* One seek step: advance the local target by step_s seconds (falling back to
- * 5% permille steps when the duration is unknown), clamp, post the seek and
- * repaint so the bar/time show the target. */
+ * 5% permille steps when the duration is unknown) and clamp 0..1000. The
+ * target is only accumulated locally — the seek itself is committed once at
+ * release (ui_player_lr_tick), so the hold never disturbs playback. */
 static void lr_seek_nudge_s(int step_s)
 {
     uint32_t step = 50;   /* 5% fallback when the duration is unknown */
@@ -1268,7 +1280,6 @@ static void lr_seek_nudge_s(int step_s)
         target = 1000;
     }
     s_lr_seek_pm = (uint16_t)target;
-    player_seek(s_lr_seek_pm);
     ui_mark_dirty();
 }
 
@@ -1281,6 +1292,11 @@ static void lr_seek_enter(void)
     uint16_t pm = 0;
     uint32_t dur = 0;
     player_progress(&pm, NULL, &dur);
+    if (s_lr_commit_pin) {
+        /* Previous commit not landed yet: its target is the real base —
+         * player_progress() still reports the stale decoded position. */
+        pm = s_lr_seek_pm;
+    }
     player_song_snapshot(NULL, NULL, NULL, &s_lr_seek_gen);
     s_lr_seek_mode = true;
     s_lr_seek_dir = s_lr_pending_dir;
@@ -1306,6 +1322,17 @@ void ui_player_lr_tick(void)
         lr_reset();   /* track stopped/ended under the hold */
         return;
     }
+    if (s_lr_commit_pin) {
+        /* Drop the post-release pin once the seek has landed, or abort it if
+         * the track changed underneath the commit (stale target). While
+         * PAUSED the seek stays pending by design — the pin then correctly
+         * keeps showing the target until playback resumes. */
+        uint32_t gen = 0;
+        player_song_snapshot(NULL, NULL, NULL, &gen);
+        if (gen != s_lr_seek_gen || !player_seek_pending()) {
+            s_lr_commit_pin = false;
+        }
+    }
     if (s_lr_seek_mode) {
         /* Track switched while seeking (EOF auto-advance, remote control):
          * the accumulated permille belonged to the old song. */
@@ -1317,7 +1344,14 @@ void ui_player_lr_tick(void)
         }
         const uint32_t key = (s_lr_seek_dir < 0) ? LV_KEY_LEFT : LV_KEY_RIGHT;
         if (!hw_button_is_held(key)) {
-            lr_reset();   /* released: the last posted target stays */
+            /* Released: commit the accumulated target with a single seek —
+             * the hold itself never posts, so audio played through the old
+             * position undisturbed and now lands at the final target.
+             * lr_reset() cleared the pin; re-arm it so the bar/time keep
+             * showing the target until player_seek_pending() clears. */
+            player_seek(s_lr_seek_pm);
+            lr_reset();
+            s_lr_commit_pin = true;
             return;
         }
         /* Acceleration: same spirit as the read page's repeat page-turn
