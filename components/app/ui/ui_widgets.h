@@ -77,12 +77,11 @@ int ui_list_window_top(ui_list_t *list, int sel, int count, int rows);
 void ui_list_reset_window(ui_list_t *list);
 
 /*
- * Move a selection index by `step` inside a list of `count` items, clamped at
- * both ends (no wrap-around — the default of RetroArch's vertical menu
- * navigation and of Android TV / desktop lists; wrapping a long list under a
- * held key jumps the cursor from one end to the other). The sign follows the
- * existing `sel - step` convention (step > 0 = UP). |step| is clamped to
- * count - 1 so a fast repeat stride lands on the opposite end, not past it.
+ * Move a selection index by `step` inside a list of `count` items, wrapping
+ * around at both ends (首尾回绕: UP on the first item lands on the last, DOWN
+ * on the last lands on the first). The sign follows the existing `sel - step`
+ * convention (step > 0 = UP). |step| is clamped to count/2 so a fast repeat
+ * stride can never wrap onto itself or reverse direction on short lists.
  */
 int ui_list_step(int sel, int step, int count);
 
