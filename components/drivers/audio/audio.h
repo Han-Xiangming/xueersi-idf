@@ -185,6 +185,24 @@ bool hw_audio_is_ready(void);
  * The app shows a hint; the console `stats` reports degraded=1. */
 bool hw_audio_link_degraded(void);
 
+/* Reason code for the last I2S link fault / L3 degrade (hw_audio_link_stats
+ * fault_code). The FIRST detector of an episode wins so the rebuild log and
+ * `stats` name the original cause, not a secondary write failure. */
+typedef enum {
+    AUDIO_LINK_FAULT_NONE = 0,
+    AUDIO_LINK_FAULT_WRITE_STALL,      /* write-timeout streak (DMA not consuming) */
+    AUDIO_LINK_FAULT_SHORT_WRITE,      /* short (w < len) or misaligned i2s write */
+    AUDIO_LINK_FAULT_SEAM_INCOMPLETE,  /* seam re-arm could not cover the ring */
+    AUDIO_LINK_FAULT_EOF_STALL,        /* TX EOF stopped for two health windows */
+    AUDIO_LINK_FAULT_RING_MISMATCH,    /* ring bytes != first-open baseline */
+    AUDIO_LINK_FAULT_CLOCK_MISMATCH,   /* BCLK/SCLK != first-enable baseline */
+    AUDIO_LINK_FAULT_TOO_MANY_REBUILDS,/* L3: rebuild window budget exhausted */
+    AUDIO_LINK_FAULT_REBUILD_FAILED,   /* L3: both rebuild attempts failed */
+} audio_link_fault_t;
+
+/* Short printable name for a fault code (never NULL). */
+const char *hw_audio_fault_name(uint32_t fault_code);
+
 /* Monotonic loop counter bumped by the I2S DMA writer task. Used by the
  * system watchdog to detect a wedged writer (e.g. cache-off PSRAM stall or
  * an unrecoverable I2S DMA hang) that mp3_watch would otherwise mask. */
@@ -204,13 +222,16 @@ uint32_t hw_audio_writer_beat(void);
  *  bclk_hz        BCLK frequency reported by the I2S driver
  *  sclk_hz        I2S source clock frequency reported by the driver
  *  ring_bytes     actual TX DMA ring size in bytes (desc x clamped buffer)
- *  degraded       1 after L3: link abandoned, audio disabled until manual restart */
+ *  degraded       1 after L3: link abandoned, audio disabled until manual restart
+ *  fault_code     audio_link_fault_t of the last fault / degrade (0 = none)
+ *  last_rebuild_s uptime seconds when the last L2 rebuild started (0 = never) */
 void hw_audio_link_stats(uint32_t *underruns, uint32_t *slow_writes,
                          uint32_t *write_fails, uint32_t *early_warnings,
                          uint32_t *recoveries, uint32_t *short_writes,
                          uint32_t *tx_eof, uint32_t *send_q_ovf,
                          uint32_t *bclk_hz, uint32_t *sclk_hz,
-                         uint32_t *ring_bytes, uint32_t *degraded);
+                         uint32_t *ring_bytes, uint32_t *degraded,
+                         uint32_t *fault_code, uint32_t *last_rebuild_s);
 
 /* True while the MP3 player owns the I2S bus AND the channel is actually
  * clocking data to the DAC (i.e. sound is being emitted). Safe for other

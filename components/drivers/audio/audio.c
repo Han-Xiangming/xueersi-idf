@@ -70,17 +70,18 @@ static const char *TAG = "hw_audio";
 #define I2S_DMA_FRAME_NUM   1024
 #define I2S_DMA_RING_BYTES  (I2S_DMA_DESC_NUM * I2S_DMA_FRAME_NUM * 4U)
 
-/* I2S TX clock source experiment switch (P1).
- * 0 = I2S_CLK_SRC_DEFAULT (ESP-IDF's PLL_F160M fractional divider, current
- *     behaviour);
+/* I2S TX clock source switch (compile-time only — never switched at runtime).
+ * 0 = I2S_CLK_SRC_DEFAULT (ESP-IDF's PLL_F160M fractional divider);
  * 1 = I2S_CLK_SRC_APLL (44.1 kHz x 256 = 11.2896 MHz synthesized exactly,
  *     removing fractional-divider edge jitter; MAX98357 BCLK jitter tolerance
- *     is 0.5 ns RMS).
+ *     is 0.5 ns RMS). Enabled on 2026-12-31 as the APLL A/B build after the
+ *     ESP-IDF "Clock Accuracy and Jitter" guidance (fractional divider ->
+ *     periodic edge-spacing jitter at 44.1 kHz from PLL_F160M).
  * APLL is shared with other peripherals, so BT/Wi-Fi coexistence and power
- * draw must be re-measured on hardware before flipping this to 1. Keep
+ * draw must be re-measured on hardware; flip back to 0 if they regress. Keep
  * CONFIG_PM_ENABLE off so DFS/light-sleep cannot change the I2S source clock. */
 #ifndef AUDIO_I2S_CLK_SRC_APLL
-#define AUDIO_I2S_CLK_SRC_APLL 0
+#define AUDIO_I2S_CLK_SRC_APLL 1
 #endif
 
 /* Track-switch fade-out: 20 ms cosine ramp over the previous track's PCM still
@@ -338,6 +339,36 @@ static int64_t  s_rebuild_win_t0_us;     /* start of the current rebuild window 
 static uint32_t s_rebuild_win_count;     /* rebuilds inside the current window */
 static uint32_t s_eof_grace;             /* L0: one grace window per EOF stall */
 static volatile uint32_t s_writer_beat;
+static volatile audio_link_fault_t s_link_fault; /* last fault / degrade reason */
+static uint32_t s_last_rebuild_s;        /* uptime (s) when the last L2 rebuild started */
+
+const char *hw_audio_fault_name(uint32_t fault_code)
+{
+    switch ((audio_link_fault_t)fault_code) {
+    case AUDIO_LINK_FAULT_WRITE_STALL:       return "write_stall";
+    case AUDIO_LINK_FAULT_SHORT_WRITE:       return "short_write";
+    case AUDIO_LINK_FAULT_SEAM_INCOMPLETE:   return "seam_incomplete";
+    case AUDIO_LINK_FAULT_EOF_STALL:         return "eof_stall";
+    case AUDIO_LINK_FAULT_RING_MISMATCH:     return "ring_mismatch";
+    case AUDIO_LINK_FAULT_CLOCK_MISMATCH:    return "clock_mismatch";
+    case AUDIO_LINK_FAULT_TOO_MANY_REBUILDS: return "too_many_rebuilds";
+    case AUDIO_LINK_FAULT_REBUILD_FAILED:    return "rebuild_failed";
+    case AUDIO_LINK_FAULT_NONE:
+    default:                                 return "none";
+    }
+}
+
+/* Record the reason for an impending L2 rebuild and mark the link dirty.
+ * Only the FIRST detector of an episode sets s_link_fault; the code is
+ * cleared when a rebuild succeeds, so the rebuild log and `stats fault=`
+ * name the original cause instead of a later secondary write failure. */
+static void audio_note_fault(audio_link_fault_t why)
+{
+    if (s_link_fault == AUDIO_LINK_FAULT_NONE) {
+        s_link_fault = why;
+    }
+    s_link_dirty = true;
+}
 
 uint32_t hw_audio_writer_beat(void)
 {
@@ -379,6 +410,21 @@ static size_t s_i2s_ring_bytes = I2S_DMA_RING_BYTES;
  * exposed through hw_audio_link_stats() for field diagnostics. */
 static uint32_t s_i2s_bclk_hz;
 static uint32_t s_i2s_sclk_hz;
+/* First-open invariants. The ring size is captured on the first successful
+ * open; BCLK/SCLK are captured on the first successful enable. A later open
+ * or enable that reports a different ring / clock means the driver did not
+ * reproduce the known-good configuration (e.g. get_info failed and fell back
+ * to the compile-time bound, or the clock source changed) — preload/seam
+ * accounting or the bit clock can no longer be trusted, so the link is marked
+ * dirty (L2) instead of streaming blindly. */
+static bool     s_i2s_baseline_set;
+static uint32_t s_i2s_ring_base_bytes;
+static bool     s_i2s_clk_base_set;
+static uint32_t s_i2s_bclk_base_hz;
+static uint32_t s_i2s_sclk_base_hz;
+static volatile bool s_baseline_bad;     /* ring or clock invariant violated */
+static uint32_t s_i2s_ring_mismatch;
+static uint32_t s_i2s_clk_mismatch;
 
 static bool IRAM_ATTR audio_tx_sent_cb(i2s_chan_handle_t handle,
                                        i2s_event_data_t *evt, void *ctx)
@@ -467,7 +513,7 @@ static void audio_health_check(void)
                  "ovf=%u); scheduling rebuild",
                  (unsigned)(AUDIO_LINK_HEALTH_WIN_US / 1000),
                  (unsigned)eof, (unsigned)ovf);
-        s_link_dirty = true;
+        audio_note_fault(AUDIO_LINK_FAULT_EOF_STALL);
         return;
     }
     s_eof_grace = 0;   /* EOFs arriving again: clear the grace state */
@@ -524,7 +570,7 @@ static void audio_prime_silence(void)
         }
         if (w != sizeof(s_seam_silence) || (w & 3U) != 0) {
             s_i2s_short_writes++;
-            s_link_dirty = true;
+            audio_note_fault(AUDIO_LINK_FAULT_SHORT_WRITE);
             break;
         }
     }
@@ -561,7 +607,8 @@ void hw_audio_link_stats(uint32_t *underruns, uint32_t *slow_writes,
                          uint32_t *recoveries, uint32_t *short_writes,
                          uint32_t *tx_eof, uint32_t *send_q_ovf,
                          uint32_t *bclk_hz, uint32_t *sclk_hz,
-                         uint32_t *ring_bytes, uint32_t *degraded)
+                         uint32_t *ring_bytes, uint32_t *degraded,
+                         uint32_t *fault_code, uint32_t *last_rebuild_s)
 {
     if (underruns)      *underruns      = s_underrun_total;
     if (slow_writes)    *slow_writes    = s_i2s_slow_writes;
@@ -575,6 +622,8 @@ void hw_audio_link_stats(uint32_t *underruns, uint32_t *slow_writes,
     if (sclk_hz)        *sclk_hz        = s_i2s_sclk_hz;
     if (ring_bytes)     *ring_bytes     = (uint32_t)s_i2s_ring_bytes;
     if (degraded)       *degraded       = s_audio_degraded ? 1U : 0U;
+    if (fault_code)     *fault_code     = (uint32_t)s_link_fault;
+    if (last_rebuild_s) *last_rebuild_s = s_last_rebuild_s;
 }
 
 /* Diagnostic-only consumer state. These used to be static locals inside the
@@ -1332,7 +1381,7 @@ static i2s_wr_result_t i2s_write_bounded(const void *data, size_t len)
     }
     if (len == 0 || (len & 3U) != 0) {
         s_i2s_short_writes++;
-        s_link_dirty = true;
+        audio_note_fault(AUDIO_LINK_FAULT_SHORT_WRITE);
         ESP_LOGE(TAG, "[AUDIO] misaligned i2s write refused: len=%u",
                  (unsigned)len);
         return I2S_WR_MISALIGNED;
@@ -1371,7 +1420,7 @@ static i2s_wr_result_t i2s_write_bounded(const void *data, size_t len)
          * every later sample is shifted (the "滋滋滋" class of fault). */
         s_i2s_short_writes++;
         s_i2s_write_fails++;
-        s_link_dirty = true;
+        audio_note_fault(AUDIO_LINK_FAULT_SHORT_WRITE);
         ESP_LOGE(TAG,
                  "[AUDIO] misaligned i2s write: len=%u written=%u; "
                  "rebuild scheduled",
@@ -1456,7 +1505,7 @@ static void i2s_seam_rearm(void)
         ESP_LOGE(TAG,
                  "[AUDIO] seam re-arm incomplete: %u/%u B; link marked dirty",
                  (unsigned)overwritten, (unsigned)ring_bytes);
-        s_link_dirty = true;
+        audio_note_fault(AUDIO_LINK_FAULT_SEAM_INCOMPLETE);
         return;
     }
     ESP_LOGW(TAG, "[AUDIO] seam re-arm: overwrite %u B (no clock reset)",
@@ -1517,6 +1566,9 @@ static void i2s_writer_task(void *arg)
          * / TX-health fault (short/misaligned write, stalled TX EOF). See the
          * fault block above. */
         if (s_link_dirty || s_link_fail_streak >= AUDIO_LINK_FAIL_LIMIT) {
+            if (s_link_fail_streak >= AUDIO_LINK_FAIL_LIMIT) {
+                audio_note_fault(AUDIO_LINK_FAULT_WRITE_STALL);
+            }
             audio_recover_link();
             continue;
         }
@@ -1881,13 +1933,35 @@ static esp_err_t audio_open_channel(void)
      * full preload can never be verified. */
     i2s_chan_info_t info;
     memset(&info, 0, sizeof(info));
+    bool info_ok = false;
     if (i2s_channel_get_info(s_i2s_chan, &info) == ESP_OK &&
         info.total_dma_buf_size > 0) {
+        info_ok = true;
         s_i2s_ring_bytes = info.total_dma_buf_size;
         s_i2s_bclk_hz = info.bclk_hz;
         s_i2s_sclk_hz = info.sclk_hz;
     } else {
         s_i2s_ring_bytes = I2S_DMA_RING_BYTES;
+    }
+    /* Ring invariant: the first open defines the baseline ring size; any later
+     * open that reports a different ring (get_info failed -> compile-time
+     * fallback, or the driver clamped differently) means preload/seam
+     * accounting is no longer provably exact -> mark the link dirty (L2). */
+    if (!s_i2s_baseline_set) {
+        if (info_ok) {
+            s_i2s_baseline_set = true;
+            s_i2s_ring_base_bytes = (uint32_t)s_i2s_ring_bytes;
+        }
+    } else if ((uint32_t)s_i2s_ring_bytes != s_i2s_ring_base_bytes) {
+        s_i2s_ring_mismatch++;
+        s_baseline_bad = true;
+        audio_note_fault(AUDIO_LINK_FAULT_RING_MISMATCH);
+        ESP_DRAM_LOGE(TAG,
+                      "[AUDIO] I2S ring mismatch: %u B vs baseline %u B "
+                      "(get_info=%s)",
+                      (unsigned)s_i2s_ring_bytes,
+                      (unsigned)s_i2s_ring_base_bytes,
+                      info_ok ? "ok" : "failed");
     }
     ESP_LOGI(TAG,
              "[AUDIO] I2S TX ring: desc=%u buf=%u B total=%u B",
@@ -1963,6 +2037,30 @@ static bool audio_enable_preloaded(void)
         s_i2s_bclk_hz = post.bclk_hz;
         s_i2s_sclk_hz = post.sclk_hz;
     }
+    /* Clock invariant: the first enable defines the BCLK/SCLK baseline; a
+     * later enable that comes back with a different bit clock or source clock
+     * (clock source fallback, APLL loss, wrong slot config) would silently
+     * shift the out-link frames -> mark the link dirty (L2). */
+    if (post.bclk_hz != 0 && post.sclk_hz != 0) {
+        if (!s_i2s_clk_base_set) {
+            s_i2s_clk_base_set = true;
+            s_i2s_bclk_base_hz = post.bclk_hz;
+            s_i2s_sclk_base_hz = post.sclk_hz;
+        } else if (post.bclk_hz != s_i2s_bclk_base_hz ||
+                   post.sclk_hz != s_i2s_sclk_base_hz) {
+            s_i2s_clk_mismatch++;
+            s_baseline_bad = true;
+            audio_note_fault(AUDIO_LINK_FAULT_CLOCK_MISMATCH);
+            ESP_DRAM_LOGE(TAG,
+                          "[AUDIO] I2S clock mismatch: bclk=%u sclk=%u vs "
+                          "baseline bclk=%u sclk=%u",
+                          (unsigned)post.bclk_hz, (unsigned)post.sclk_hz,
+                          (unsigned)s_i2s_bclk_base_hz,
+                          (unsigned)s_i2s_sclk_base_hz);
+        } else if ((uint32_t)s_i2s_ring_bytes == s_i2s_ring_base_bytes) {
+            s_baseline_bad = false;   /* both invariants hold again */
+        }
+    }
     s_i2s_disabled = false;
     audio_health_reset();
     return true;
@@ -1984,23 +2082,40 @@ static void audio_close_channel(void)
     s_tx_cb_ok = false;
 }
 
+/* L3 only: detach DIN from the I2S DOUT signal and hold it low.
+ * i2s_del_channel() clears the driver's pin reservation but leaves the GPIO
+ * matrix routing of the DOUT signal in place (ESPHome's park_dout_pin_() notes
+ * the same after i2s_del_channel). With the clocks stopped the pin would hold
+ * whatever level the DMA cut at. Pull it low so the dead link's input is idle.
+ * Never called on a path that reopens the channel: audio_open_channel()
+ * re-routes the pin via i2s_channel_init_std_mode(). */
+static void audio_park_dout(void)
+{
+    gpio_reset_pin(PIN_NUM_I2S_DIN);
+    gpio_set_direction(PIN_NUM_I2S_DIN, GPIO_MODE_OUTPUT);
+    gpio_set_level(PIN_NUM_I2S_DIN, 0);
+}
+
 /* L3: give up on the link. No automatic restart — a device that rebooted
  * itself here looped forever (fault -> rebuild -> fault -> restart) and threw
- * away the user's screen/reader position. Instead: stop the clocks once, leave
- * the link dead, log loudly and let the app show a "restart required" hint.
- * hw_audio_link_degraded() exposes this to the UI and the console `stats`. */
-static void audio_enter_degraded(const char *why)
+ * away the user's screen/reader position. Instead: stop the clocks once, park
+ * DIN low, leave the link dead, log loudly and let the app show a "restart
+ * required" hint. hw_audio_link_degraded() exposes this to the UI and the
+ * console `stats` (degraded=1, fault=<reason>). */
+static void audio_enter_degraded(audio_link_fault_t why)
 {
     s_audio_degraded = true;
+    s_link_fault = why;
     s_link_dirty = false;
     s_link_fail_streak = 0;
     s_link_rebuilding = false;
     audio_close_channel();      /* final controlled stop; the amp is stuck */
+    audio_park_dout();          /* detach DIN from I2S DOUT and hold it low */
     audio_drop_ring_items();
     ESP_DRAM_LOGE(TAG,
                   "[AUDIO] I2S link degraded (%s): audio disabled until a manual "
                   "restart (rebuilds=%u, rebuilds_in_window=%u)",
-                  why, (unsigned)s_link_rebuilds,
+                  hw_audio_fault_name((uint32_t)why), (unsigned)s_link_rebuilds,
                   (unsigned)s_rebuild_win_count);
 }
 
@@ -2046,17 +2161,19 @@ static void audio_recover_link(void)
     }
     s_rebuild_win_count++;
     s_last_rebuild_us = now;
+    s_last_rebuild_s = (uint32_t)(now / 1000000);
 
     ESP_DRAM_LOGE(TAG,
-                  "[AUDIO] I2S link fault (dirty=%d streak=%u short=%u "
+                  "[AUDIO] I2S link fault (%s; dirty=%d streak=%u short=%u "
                   "ovf=%u eof_stall=%u, rebuild %u/%u in window); rebuilding",
+                  hw_audio_fault_name((uint32_t)s_link_fault),
                   (int)s_link_dirty, (unsigned)s_link_fail_streak,
                   (unsigned)s_i2s_short_writes, (unsigned)s_q_ovf_events,
                   (unsigned)s_eof_stalls,
                   (unsigned)s_rebuild_win_count,
                   (unsigned)AUDIO_REBUILD_WIN_MAX);
     if (s_rebuild_win_count > AUDIO_REBUILD_WIN_MAX) {
-        audio_enter_degraded("too many rebuilds in 60 s");
+        audio_enter_degraded(AUDIO_LINK_FAULT_TOO_MANY_REBUILDS);
         return;
     }
 
@@ -2087,14 +2204,20 @@ static void audio_recover_link(void)
         }
     }
     if (!rebuilt) {
-        audio_enter_degraded("rebuild failed");
+        audio_enter_degraded(AUDIO_LINK_FAULT_REBUILD_FAILED);
         return;
     }
     /* Second drain: catches a PCM write that raced the rebuilding flag. */
     audio_drop_ring_items();
     s_wr_stalls = 0;
     s_link_fail_streak = 0;
-    s_link_dirty = false;
+    /* A ring/clock invariant mismatch found during this rebuild keeps the
+     * link dirty so the next loop rebuilds again (rate limited, bounded by
+     * the window budget -> L3); otherwise the episode is over. */
+    s_link_dirty = s_baseline_bad;
+    if (!s_baseline_bad) {
+        s_link_fault = AUDIO_LINK_FAULT_NONE;
+    }
     s_eof_grace = 0;
     s_pause_rearmed = false;   /* next idle must arm its own silence re-arm */
     s_link_rebuilding = false;
@@ -2168,8 +2291,14 @@ void hw_audio_init(void)
 
     s_ready = true;
 
-    ESP_LOGI(TAG, "[AUDIO] I2S ready (i2s_std WRITER, %u Hz fixed)",
-             (unsigned)s_rate);
+    ESP_LOGI(TAG, "[AUDIO] I2S ready (i2s_std WRITER, %u Hz fixed, clk_src=%s)",
+             (unsigned)s_rate,
+#if AUDIO_I2S_CLK_SRC_APLL && defined(SOC_I2S_SUPPORTS_APLL) && SOC_I2S_SUPPORTS_APLL
+             "APLL"   /* boot log marker for the APLL A/B build (see stats bclk/sclk) */
+#else
+             "PLL"
+#endif
+             );
 
     /* Route starts at the speaker. The Bluetooth link callback (see
      * hw_audio_on_bt_conn_state) flips it on connect/disconnect, so output

@@ -374,9 +374,11 @@ static void xm_console_handle_cmd(const char *cmd)
         uint32_t und = 0, slow = 0, fails = 0, warns = 0, rec = 0;
         uint32_t shortw = 0, eof = 0, qovf = 0;
         uint32_t i2sbclk = 0, i2ssclk = 0, i2sring = 0, i2sdegraded = 0;
+        uint32_t i2sfault = 0, i2srb_s = 0;
         hw_audio_link_stats(&und, &slow, &fails, &warns, &rec,
                             &shortw, &eof, &qovf,
-                            &i2sbclk, &i2ssclk, &i2sring, &i2sdegraded);
+                            &i2sbclk, &i2ssclk, &i2sring, &i2sdegraded,
+                            &i2sfault, &i2srb_s);
         ESP_LOGI(TAG,
                  "[STATS] uptime=%llu s reset=%d heap=%u B min_free=%u B "
                  "dram_free=%u B psram_free=%u B tasks=%u",
@@ -394,7 +396,8 @@ static void xm_console_handle_cmd(const char *cmd)
                  "beats(lvgl=%u i2s_wr=%u) "
                  "audio(underruns=%u slow=%u short=%u fails=%u early=%u "
                  "rebuilds=%u tx_eof=%u q_ovf=%u) "
-                 "i2s(ring=%u B bclk=%u sclk=%u degraded=%u)",
+                 "i2s(ring=%u B bclk=%u sclk=%u degraded=%u fault=%u:%s "
+                 "last_rebuild_s=%u)",
                  hw_battery_voltage(), (unsigned)hw_battery_percent(),
                  (int)player_state(), (int)hw_sd_is_ready(),
                  (unsigned)lvgl_beat, (unsigned)writer_beat,
@@ -402,7 +405,8 @@ static void xm_console_handle_cmd(const char *cmd)
                  (unsigned)fails, (unsigned)warns, (unsigned)rec,
                  (unsigned)eof, (unsigned)qovf,
                  (unsigned)i2sring, (unsigned)i2sbclk, (unsigned)i2ssclk,
-                 (unsigned)i2sdegraded);
+                 (unsigned)i2sdegraded, (unsigned)i2sfault,
+                 hw_audio_fault_name(i2sfault), (unsigned)i2srb_s);
     }
     else if (strcmp(cmd, "backtrace") == 0) {
         ESP_LOGW(TAG, "[CONSOLE] backtrace of all tasks");
