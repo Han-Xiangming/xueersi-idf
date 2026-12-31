@@ -108,6 +108,12 @@ static const int16_t s_fade_cos_q15[FADE_OUT_STEPS + 1] = {
 /* Set by hw_audio_pipeline_switch(): the writer fades the queued old-track PCM
  * to zero before dropping the rest and re-arming. */
 static bool s_flush_fadeout;
+/* Fade-in after a fade-out flush (writer task only): once the old PCM has been
+ * ramped to zero, the next real PCM handed to the DMA is ramped up over the
+ * same 20 ms cosine. Without it the new stream starts at whatever sample value
+ * the seek target happens to land on, i.e. a step from silence = click. */
+static bool   s_fadein_pending;
+static size_t s_fadein_pos;   /* frames already ramped, 0..FADE_OUT_FRAMES */
 
 /* Time for the DMA to flush its in-flight descriptors (~48 KB at 44.1 kHz
  * stereo ≈ 280 ms) after the PCM ring has drained. The writer waits this out
@@ -1624,6 +1630,8 @@ static void i2s_writer_task(void *arg)
                 }
                 ESP_LOGW(TAG, "[AUDIO] seam fade-out: %u frames ramped to zero",
                          (unsigned)fade_frames);
+                s_fadein_pending = true;
+                s_fadein_pos = 0;
             }
             /* Drop anything the fade did not consume so the next track starts
              * clean. The channel is deliberately NOT disabled/re-enabled here
@@ -1820,6 +1828,20 @@ static void i2s_writer_task(void *arg)
                     int32_t a = dp[i] < 0 ? -dp[i] : dp[i];
                     if (a > s_post_peak) {
                         s_post_peak = a;
+                    }
+                }
+                if (s_fadein_pending) {
+                    int16_t *wp = (int16_t *)item;
+                    size_t remain = (FADE_OUT_FRAMES - s_fadein_pos) * 2;
+                    size_t take = (dn < remain) ? dn : remain;
+                    for (size_t k = 0; k < take; k++) {
+                        size_t fr = s_fadein_pos + k / 2;   /* L/R share a frame */
+                        int32_t g = 32767 - s_fade_cos_q15[(fr * FADE_OUT_STEPS) / FADE_OUT_FRAMES];
+                        wp[k] = (int16_t)(((int32_t)wp[k] * g) >> 15);
+                    }
+                    s_fadein_pos += take / 2;
+                    if (s_fadein_pos >= FADE_OUT_FRAMES) {
+                        s_fadein_pending = false;
                     }
                 }
                 i2s_wr_result_t wr = i2s_write_bounded(item, written);
@@ -2662,10 +2684,12 @@ void hw_audio_pipeline_flush(void)
 }
 
 /* Hard track switch: like hw_audio_pipeline_flush() but the writer also
- * overwrites the DMA descriptor ring with silence so any previous track's
- * PCM still queued in descriptors ahead of the DMA pointer is discarded. Use
- * this on a real switch (stop->next, manual next/prev) where residual audio
- * must not bleed into the next song. Synchronous. */
+ * fades the queued PCM to zero (20 ms cosine) before dropping the rest and
+ * re-arming the DMA ring with silence, and ramps the next real PCM back in
+ * over the same 20 ms (s_fadein_pending). Use this on a real switch
+ * (stop->next, manual next/prev) and on an in-track seek: both cut a waveform
+ * mid-sample and a hard cut to silence is an audible click (the 5 kHz
+ * speaker-ringing click captured on device). Synchronous. */
 void hw_audio_pipeline_switch(void)
 {
     if (s_route == AUDIO_ROUTE_BT) {
@@ -2675,10 +2699,11 @@ void hw_audio_pipeline_switch(void)
     if (s_i2s_task == NULL) {
         return;   /* no writer to flush (init failed / not yet up) */
     }
-    /* Fade (~20 ms) + full-ring silence fill (~272 ms) + disable/enable must
-     * all finish (confirmed by generation) before the caller opens the next
-     * track, otherwise its first PCM lands in the ring mid-flush and is
-     * dropped. The bounded, WDT-fed wait also covers a parked writer. */
+    /* Fade (~20 ms) + full-ring silence fill (~280 ms, no clock stop: the
+     * channel stays running and auto_clear loops the silence) must all finish
+     * (confirmed by generation) before the caller writes the new PCM,
+     * otherwise it lands in the ring mid-flush and is dropped. The bounded,
+     * WDT-fed wait also covers a parked writer. */
     hw_audio_flush_wait(hw_audio_flush_begin(true));  /* fade old PCM to zero */
 }
 

@@ -152,10 +152,12 @@ void hw_audio_park(void);
  *    (no clock reset). Call from the task that owns PCM writes. */
 void hw_audio_pipeline_flush(void);
 
-/* Hard track switch: like hw_audio_pipeline_flush() but the writer ALWAYS
- * overwrites the entire DMA descriptor ring with silence, so any previous
- * track's PCM still sitting in descriptors ahead of the DMA pointer is
- * discarded. Synchronous: blocks until the writer is done. */
+/* Hard switch / seek seam: like hw_audio_pipeline_flush() but the writer
+ * fades the queued PCM to zero (20 ms cosine), drops the rest and overwrites
+ * the entire DMA descriptor ring with silence (no clock stop), then ramps the
+ * next real PCM back in over 20 ms. Use on manual next/prev and on an
+ * in-track seek — a soft flush cuts the waveform mid-sample into silence,
+ * which is an audible click. Synchronous: blocks until the writer is done. */
 void hw_audio_pipeline_switch(void);
 
 /* Result of a PCM write, so the caller can distinguish "streamed" from
