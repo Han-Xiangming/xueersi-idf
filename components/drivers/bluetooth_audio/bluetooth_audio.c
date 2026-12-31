@@ -108,6 +108,9 @@ static bt_avrc_sync_vol_cb_t s_sync_vol_cb;
 #define BT_TD_SAFETY_MS        (4000)       /* deferred-teardown safety net */
 #define BT_TD_QUIET_PASSES     (3)          /* consecutive idle polls before disable:
                                              * drains in-flight HCI commands */
+#define BT_TD_DISABLE_DRAIN_MS (200)        /* >= BTA_DISABLE_DELAY: let the disable
+                                             * sequence's own last HCI commands be
+                                             * answered before hci-layer teardown */
 
 /* A2DP/SBC always streams at 44.1 kHz; other input rates are resampled. */
 #define BT_STREAM_RATE         44100
@@ -1278,6 +1281,15 @@ static void bluetooth_audio_teardown(void *param1, uint32_t param2)
                                pdMS_TO_TICKS(BT_TD_RETRY_MS));
         return;
     }
+    /* esp_bluedroid_disable() returns once BTA reports the stack disabled, but
+     * the disable sequence issues its final HCI commands (write_scan_enable,
+     * inquiry_cancel, ...) right up to that point, and esp_bluedroid_deinit()
+     * below triggers hci_shut_down(). If those commands are still awaiting a
+     * response, the hci-layer teardown frees the command mutex under the
+     * working thread and it asserts on the freed mutex (queue.c:1709). Give
+     * the controller time to answer everything before tearing the hci layer
+     * down (>= BTA_DISABLE_DELAY, the 200 ms the stack itself waits). */
+    vTaskDelay(pdMS_TO_TICKS(BT_TD_DISABLE_DRAIN_MS));
     /* Links are down: the profile deinits are safe now (BTA already tore the
      * profiles down inside esp_bluedroid_disable, so these mostly no-op —
      * the AVRCP-before-A2DP ordering is handled by the stack itself). */
