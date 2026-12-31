@@ -158,7 +158,8 @@ void ui_refresh_bt(void)
         /* Devices occupy list rows 1..(UI_LIST_ROWS-1); the switch stays pinned at
          * row 0. The device selection index is (s_bt_sel - 1). */
         int dev_sel = s_bt_sel - 1;
-        int dev_top = ui_list_top(dev_sel, count, UI_LIST_ROWS - 1);
+        int dev_top = ui_list_window_top(&s_ui.bt_list, dev_sel, count,
+                                         UI_LIST_ROWS - 1);
         for (int i = 1; i < UI_LIST_ROWS; i++) {
             int idx = dev_top + (i - 1);
             const int sel = (dev_sel == idx);
@@ -227,9 +228,18 @@ void ui_refresh_bt(void)
         }
         else {
             if (count) {
-                char st[28];
-                snprintf(st, sizeof(st), "%d " UI_STR_BT_DEVICES, count);
-                st[27] = '\0';
+                char st[32];
+                char pos[16];
+                if (s_bt_sel > 0 &&
+                    ui_list_pos_text(pos, sizeof(pos), dev_sel, count,
+                                     UI_LIST_ROWS - 1)) {
+                    snprintf(st, sizeof(st), "%d " UI_STR_BT_DEVICES " %s",
+                             count, pos);
+                }
+                else {
+                    snprintf(st, sizeof(st), "%d " UI_STR_BT_DEVICES, count);
+                }
+                st[31] = '\0';
                 ui_theme_text_set(s_ui.bt_status, st);
             }
             else {
@@ -308,7 +318,7 @@ void ui_bt_adjust(int step)
         }
         int count = bluetooth_audio_device_count();
         int total = 1 + count;
-        s_bt_sel = (s_bt_sel - step + total) % total;
+        s_bt_sel = ui_list_step(s_bt_sel, step, total);
 }
 
 /* Select: start a fresh sink scan (only meaningful when the radio is on). */

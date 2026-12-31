@@ -1,6 +1,8 @@
 /*
  * Reusable UI components. See ui_widgets.h.
  */
+#include <stdio.h>
+
 #include "ui_widgets.h"
 
 void ui_list_create(ui_list_t *list, lv_obj_t *parent, int rows,
@@ -12,6 +14,7 @@ void ui_list_create(ui_list_t *list, lv_obj_t *parent, int rows,
     list->rows   = rows;
     list->row_h  = row_h;
     list->first_y = first_y;
+    list->top    = 0;
 
     for (int i = 0; i < UI_LIST_MAX_ROWS; i++) {
         list->row_bg[i] = NULL;
@@ -89,19 +92,85 @@ static void ui_list_row_focus(ui_list_t *list, int row, bool on)
     }
 }
 
-int ui_list_top(int sel, int count, int rows)
+int ui_list_window_top(ui_list_t *list, int sel, int count, int rows)
 {
-    int top = sel - 1;
+    if (list == NULL || rows < 1) {
+        return 0;
+    }
+    int max_top = count - rows;
+    if (max_top < 0) {
+        max_top = 0;
+    }
+    int top = list->top;
+    if (top > max_top) {
+        top = max_top;
+    }
     if (top < 0) {
         top = 0;
     }
-    if (top > count - rows) {
-        top = count - rows;
+    /* Hysteresis: only shift the window when the selection would leave it. */
+    if (sel < top) {
+        top = sel;
+    }
+    else if (sel >= top + rows) {
+        top = sel - rows + 1;
+    }
+    if (top > max_top) {
+        top = max_top;
     }
     if (top < 0) {
         top = 0;
     }
+    list->top = top;
     return top;
+}
+
+void ui_list_reset_window(ui_list_t *list)
+{
+    if (list != NULL) {
+        list->top = 0;
+    }
+}
+
+int ui_list_step(int sel, int step, int count)
+{
+    if (count <= 1) {
+        return 0;
+    }
+    int lim = count / 2;
+    if (lim < 1) {
+        lim = 1;
+    }
+    if (step > lim) {
+        step = lim;
+    }
+    else if (step < -lim) {
+        step = -lim;
+    }
+    int next = (sel - step) % count;
+    if (next < 0) {
+        next += count;
+    }
+    return next;
+}
+
+bool ui_list_pos_text(char *buf, size_t len, int sel, int count, int rows)
+{
+    if (buf == NULL || len == 0) {
+        return false;
+    }
+    buf[0] = '\0';
+    if (count <= 0 || count <= rows) {
+        return false;
+    }
+    if (sel < 0) {
+        sel = 0;
+    }
+    if (sel >= count) {
+        sel = count - 1;
+    }
+    snprintf(buf, len, "%d/%d", sel + 1, count);
+    return true;
 }
 
 void ui_list_row(ui_list_t *list, int row, int idx, int count,

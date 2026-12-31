@@ -459,19 +459,26 @@ bool ui_marquee_step(ui_marquee_t *mq, char *out, size_t out_size,
     if (w <= max_w) {
         mq->scrolling = false;
         mq->ofs = 0;
+        mq->src[0] = '\0';      /* next wide name is a fresh start (hold applies) */
         snprintf(out, out_size, "%s", name);
         return false;
     }
+    uint32_t now = lv_tick_get();
     /* Need to scroll. */
     if (mq->src[0] == '\0' || strncmp(mq->src, name, MQ_SRC_LEN) != 0) {
-        /* New/changed name: (re)start from the beginning. */
+        /* New/changed name: (re)start from the beginning after a short hold so
+         * a selection moving at key-repeat speed does not flash the marquee. */
         strncpy(mq->src, name, MQ_SRC_LEN - 1);
         mq->src[MQ_SRC_LEN - 1] = '\0';
         mq->ofs = 0;
+        mq->hold_until = now + MQ_START_HOLD_MS;
+        mq->at = mq->hold_until;    /* first step is one cadence after the hold */
     }
     mq->scrolling = true;
-    uint32_t now = lv_tick_get();
-    if (now - mq->at >= LIST_SCROLL_MS) {
+    if ((int32_t)(now - mq->hold_until) < 0) {
+        mq->ofs = 0;                /* hold: keep showing the head of the name */
+    }
+    else if (now - mq->at >= LIST_SCROLL_MS) {
         mq->at = now;
         mq->ofs++;
     }
@@ -1197,15 +1204,51 @@ static void ui_action(void)
     ui_refresh();
 }
 
+/* Hold-to-accelerate for list selection. The keypad auto-repeats every 90 ms
+ * after a 250 ms hold (ui_input_init); the stride grows with the TOTAL hold
+ * time, the same run-based scheme the volume / backlight ramps use. A tap
+ * stays one row; a hold sweeps a 256-entry list in a few seconds. Releasing
+ * for UI_LIST_RUN_GAP_MS or reversing direction starts a fresh run. */
+#define UI_LIST_RUN_GAP_MS   400    /* idle this long = a new press run */
+#define UI_LIST_ACCEL2_MS    600    /* held past this: 2 rows per repeat */
+#define UI_LIST_ACCEL3_MS    1400   /* held past this: 4 rows per repeat */
+
+static int      s_list_run_dir;     /* +1 / -1 direction of the current run */
+static uint32_t s_list_run_ms;      /* tick when the current run began */
+
+static int ui_list_run_stride(int step)
+{
+    const int sign = (step > 0) ? 1 : -1;
+    const uint32_t now = lv_tick_get();
+
+    if (sign != s_list_run_dir ||
+        lv_tick_elaps(s_list_run_ms) > UI_LIST_RUN_GAP_MS) {
+        s_list_run_dir = sign;
+        s_list_run_ms = now;
+    }
+    const uint32_t held = lv_tick_elaps(s_list_run_ms);
+    int stride = 1;
+    if (held >= UI_LIST_ACCEL3_MS) {
+        stride = 4;
+    }
+    else if (held >= UI_LIST_ACCEL2_MS) {
+        stride = 2;
+    }
+    return sign * stride;
+}
+
 static void ui_adjust(int step)
 {
     ui_mark_dirty();                   /* selection / scroll changed */
+    /* Pages whose ↑↓ drive volume (playing) or backlight (reader) only read
+     * the sign of `step`, so the accelerated stride passes through harmlessly. */
+    const int stride = ui_list_run_stride(step);
     switch (ui_nav_current()) {
-    case UI_PAGE_SETTINGS:   ui_settings_adjust(step); break;
-    case UI_PAGE_PLAYER:     ui_player_adjust(step);   break;
-    case UI_PAGE_BT:         ui_bt_adjust(step);       break;
-    case UI_PAGE_EBOOK_LIST: ui_ebook_adjust(step);    break;
-    case UI_PAGE_EBOOK_READ: ui_ebook_adjust(step);    break;
+    case UI_PAGE_SETTINGS:   ui_settings_adjust(stride); break;
+    case UI_PAGE_PLAYER:     ui_player_adjust(stride);   break;
+    case UI_PAGE_BT:         ui_bt_adjust(stride);       break;
+    case UI_PAGE_EBOOK_LIST: ui_ebook_adjust(stride);    break;
+    case UI_PAGE_EBOOK_READ: ui_ebook_adjust(stride);    break;
     default: break;
     }
     /* No synchronous ui_refresh(): the 60Hz main loop repaints from

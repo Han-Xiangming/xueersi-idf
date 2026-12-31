@@ -534,7 +534,7 @@ void ui_settings_adjust(int step)
     const int n = (s_set_view == SET_VIEW_GROUPS)
                     ? SET_GRP_COUNT
                     : s_group_cnt[s_set_group];
-    s_setting_sel = (s_setting_sel - step + n) % n;
+    s_setting_sel = ui_list_step(s_setting_sel, step, n);
 }
 
 void ui_settings_lr(int dir)

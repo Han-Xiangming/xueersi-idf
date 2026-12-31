@@ -10,6 +10,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
 
 #include "ui_theme.h"
 
@@ -28,6 +29,7 @@ typedef struct {
     int       rows;                       /* visible rows */
     int       row_h;                      /* row pitch in px */
     int       first_y;                    /* y of row 0 */
+    int       top;                        /* first visible list index (edge window) */
 
     /* Paint shadow: what each row currently SHOWS. A row's whole visual state
      * is a function of (blank, selected, text): the focus fill and both text
@@ -61,11 +63,30 @@ void ui_list_create(ui_list_t *list, lv_obj_t *parent, int rows,
 void ui_list_invalidate_paint(ui_list_t *list);
 
 /*
- * Scroll window: index of the first visible row. Keeps the selection centred
- * (one row of context above it) and clamps at both ends of the list — the
- * "top = sel - 1" rule every list used before.
+ * Edge-scrolling window: index of the first visible row. The window stays put
+ * while the selection moves inside the visible rows and only shifts when the
+ * selection would leave it, so a press inside the window repaints just the two
+ * affected rows instead of scrolling the whole list every time. `rows` is the
+ * number of visible rows the window covers (the BT device rows use rows - 1
+ * because row 0 is the pinned switch). State lives in list->top; call
+ * ui_list_reset_window() when the same widgets start showing a different list.
  */
-int ui_list_top(int sel, int count, int rows);
+int ui_list_window_top(ui_list_t *list, int sel, int count, int rows);
+
+/* Reset the edge window to the top (view / source switch, new content). */
+void ui_list_reset_window(ui_list_t *list);
+
+/*
+ * Advance a selection index by `step` inside a list of `count` items with
+ * wrap-around. The sign follows the existing `sel - step` convention
+ * (step > 0 = UP). |step| is clamped to count/2 so a fast repeat stride can
+ * never wrap onto itself or reverse direction on short lists.
+ */
+int ui_list_step(int sel, int step, int count);
+
+/* Format the position indicator "sel+1/count" into `buf`. Returns false
+ * (empty buffer) while the list fits the window, where it would add nothing. */
+bool ui_list_pos_text(char *buf, size_t len, int sel, int count, int rows);
 
 /*
  * Paint one visible row.

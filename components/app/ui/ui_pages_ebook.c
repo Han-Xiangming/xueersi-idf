@@ -262,7 +262,8 @@ void ui_refresh_ebook_list(void)
 {
         if (s_ebv == EBV_SOURCE) {
             /* Source picker: <ALL> (whole eBook tree) + top-level folders. */
-            int top = ui_list_top(s_eb_src_sel, s_eb_src_count, UI_LIST_ROWS);
+            int top = ui_list_window_top(&s_ui.eb_list, s_eb_src_sel,
+                                         s_eb_src_count, UI_LIST_ROWS);
             const bool sel_changed = (s_eb_src_sel != s_paint_eb_src_sel)
                                    || (top != s_paint_eb_src_top);
             for (int i = 0; i < UI_LIST_ROWS; i++) {
@@ -283,7 +284,18 @@ void ui_refresh_ebook_list(void)
                 s_paint_eb_src_sel = s_eb_src_sel;
                 s_paint_eb_src_top = top;
             }
-            ui_theme_text_set(s_ui.eb_status, UI_STR_SEL_EBOOK);
+            {
+                char pos[16];
+                char sbuf[64];
+                if (ui_list_pos_text(pos, sizeof(pos), s_eb_src_sel,
+                                     s_eb_src_count, UI_LIST_ROWS)) {
+                    snprintf(sbuf, sizeof(sbuf), "%s %s", UI_STR_SEL_EBOOK, pos);
+                    ui_theme_text_set(s_ui.eb_status, sbuf);
+                }
+                else {
+                    ui_theme_text_set(s_ui.eb_status, UI_STR_SEL_EBOOK);
+                }
+            }
             ui_set_hint(UI_STR_HINT_NAV);
             return;
         }
@@ -294,7 +306,7 @@ void ui_refresh_ebook_list(void)
             s_eb_sel = count - 1;
         }
         ui_eb_refresh_dup_tags();
-        int top = ui_list_top(s_eb_sel, count, UI_LIST_ROWS);
+        int top = ui_list_window_top(&s_ui.eb_list, s_eb_sel, count, UI_LIST_ROWS);
         const bool sel_changed = (s_eb_sel != s_paint_eb_sel);
         /* While a source load is in flight, the engine still publishes the
          * previous source's list. Suppress drawing it so we don't flash the
@@ -341,10 +353,18 @@ void ui_refresh_ebook_list(void)
         }
         else {
             char buf[80];
+            char pos[16];
             if (ebook_scan_truncated()) {
                 snprintf(buf, sizeof(buf), "[%s] %d 本+ (超出上限)",
                          ebook_current_src_name(), count);
-            } else {
+            }
+            else if (ui_list_pos_text(pos, sizeof(pos), s_eb_sel, count,
+                                      UI_LIST_ROWS)) {
+                /* Scrolling list: "[src] 12/256" carries position and total. */
+                snprintf(buf, sizeof(buf), "[%s] %s",
+                         ebook_current_src_name(), pos);
+            }
+            else {
                 snprintf(buf, sizeof(buf), "[%s] %d 本",
                          ebook_current_src_name(), count);
             }
@@ -417,6 +437,7 @@ void ui_ebook_list_action(void)
             /* The rows now show a DIFFERENT source: drop the paint shadow so
              * the focus/accent repaint is not skipped on a same-shape list. */
             ui_list_invalidate_paint(&s_ui.eb_list);
+            ui_list_reset_window(&s_ui.eb_list);
             s_eb_loading = true;   /* hide stale books until this load finishes */
             set_action("加载中");
             return;
@@ -537,14 +558,14 @@ void ui_ebook_adjust(int step)
         }
         if (s_ebv == EBV_SOURCE) {
             if (s_eb_src_count > 0) {
-                s_eb_src_sel = (s_eb_src_sel - step + s_eb_src_count) % s_eb_src_count;
+                s_eb_src_sel = ui_list_step(s_eb_src_sel, step, s_eb_src_count);
             }
             return;
         }
         {
             int count = ebook_scan_count();
             if (count > 0) {
-                s_eb_sel = (s_eb_sel - step + count) % count;
+                s_eb_sel = ui_list_step(s_eb_sel, step, count);
             }
         }
 }
@@ -637,6 +658,7 @@ bool ui_ebook_esc(void)
         return false;
     }
     s_ebv = EBV_SOURCE;
+    ui_list_reset_window(&s_ui.eb_list);
     s_paint_eb_src_sel = -1;
     s_paint_eb_src_top = -1;
     ui_mark_dirty();
@@ -671,11 +693,11 @@ void ui_ebook_notify_sd_change(void)
 /* Selected book row marquee (long filename scrolls). */
 void ui_ebook_list_marquee(void)
 {
-    if (!s_eb_mq.scrolling) {
-        return;
+    if (s_ebv != EBV_LIST || !s_eb_mq.scrolling) {
+        return;                     /* source picker shares the rows; no marquee */
     }
     int count = ebook_scan_count();
-    int top = ui_list_top(s_eb_sel, count, UI_LIST_ROWS);
+    int top = ui_list_window_top(&s_ui.eb_list, s_eb_sel, count, UI_LIST_ROWS);
     int i = s_eb_sel - top;
     if (i < 0 || i >= UI_LIST_ROWS) {
         return;

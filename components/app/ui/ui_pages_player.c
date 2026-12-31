@@ -958,7 +958,7 @@ void ui_player_list_marquee(void)
     if (!s_mp3_mq.scrolling) {
         return;                     /* selected name fits / no scroll */
     }
-    int top = ui_list_top(s_mp3_sel, s_mp3_count, UI_LIST_ROWS);
+    int top = ui_list_window_top(&s_ui.pl_list, s_mp3_sel, s_mp3_count, UI_LIST_ROWS);
     int i = s_mp3_sel - top;
     if (i < 0 || i >= UI_LIST_ROWS) {
         return;                     /* selected row off-screen */
@@ -975,7 +975,7 @@ void ui_refresh_player(void)
 {
         if (s_pv == PV_SOURCE) {
             /* Source picker: <ALL> (whole card) + top-level folders. */
-            int top = ui_list_top(s_src_sel, s_src_count, UI_LIST_ROWS);
+            int top = ui_list_window_top(&s_ui.pl_list, s_src_sel, s_src_count, UI_LIST_ROWS);
             const bool sel_changed = (s_src_sel != s_paint_src_sel)
                                    || (top != s_paint_mp3_top);
             for (int i = 0; i < UI_LIST_ROWS; i++) {
@@ -996,7 +996,16 @@ void ui_refresh_player(void)
                 s_paint_src_sel = s_src_sel;
                 s_paint_mp3_top = top;
             }
-            ui_theme_text_set(s_ui.status, "--");
+            {
+                char pos[16];
+                if (ui_list_pos_text(pos, sizeof(pos), s_src_sel, s_src_count,
+                                     UI_LIST_ROWS)) {
+                    ui_theme_text_set(s_ui.status, pos);
+                }
+                else {
+                    ui_theme_text_set(s_ui.status, "--");
+                }
+            }
             /* While a track is playing the now-playing marquee owns this row
              * (left name + right time). The idle hint only applies when
              * nothing is playing — otherwise the two writers would fight
@@ -1033,7 +1042,7 @@ void ui_refresh_player(void)
                 s_mp3_sel = cur;
             }
         }
-        int top = ui_list_top(s_mp3_sel, s_mp3_count, UI_LIST_ROWS);
+        int top = ui_list_window_top(&s_ui.pl_list, s_mp3_sel, s_mp3_count, UI_LIST_ROWS);
         const bool sel_changed = (s_mp3_sel != s_paint_mp3_sel)
                                  || (top != s_paint_mp3_top);
         for (int i = 0; i < UI_LIST_ROWS; i++) {
@@ -1114,6 +1123,13 @@ void ui_refresh_player(void)
                                     : player_repeat_mode() == PLAYER_REPEAT_RANDOM
                                           ? "循环:随机" : "循环:列表")
                                  : "无MP3文件";
+                    char pos[16];
+                    char posbuf[48];
+                    if (ui_list_pos_text(pos, sizeof(pos), s_mp3_sel,
+                                         s_mp3_count, UI_LIST_ROWS)) {
+                        snprintf(posbuf, sizeof(posbuf), "%s %s", idle_msg, pos);
+                        idle_msg = posbuf;
+                    }
                     ui_pl_prog(idle_msg);
                 }
             }
@@ -1160,6 +1176,7 @@ void ui_player_action(void)
             /* The rows now show a DIFFERENT folder: drop the paint shadow so
              * the focus/accent repaint is not skipped on a same-shape list. */
             ui_list_invalidate_paint(&s_ui.pl_list);
+            ui_list_reset_window(&s_ui.pl_list);
             s_mp3_loading = true;   /* hide stale list until this load finishes */
             set_action("加载中");
             return;
@@ -1187,7 +1204,7 @@ void ui_player_adjust(int step)
 {
         if (s_pv == PV_SOURCE) {
             if (s_src_count > 0) {
-                s_src_sel = (s_src_sel - step + s_src_count) % s_src_count;
+                s_src_sel = ui_list_step(s_src_sel, step, s_src_count);
             }
             return;
         }
@@ -1198,7 +1215,7 @@ void ui_player_adjust(int step)
             ui_volume_change(step);
         }
         else if (s_mp3_count > 0) {
-            s_mp3_sel = (s_mp3_sel - step + s_mp3_count) % s_mp3_count;
+            s_mp3_sel = ui_list_step(s_mp3_sel, step, s_mp3_count);
         }
 }
 
@@ -1411,6 +1428,7 @@ bool ui_player_esc(void)
         return true;
     }
     s_pv = PV_SOURCE;
+    ui_list_reset_window(&s_ui.pl_list);
     s_paint_src_sel = -1;   /* force source picker repaint */
     ui_mark_dirty();
     ui_refresh();

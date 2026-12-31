@@ -62,6 +62,11 @@ typedef enum {
  * step dirties a full-width label row on the SPI2 bus the SD card shares. */
 #define LIST_SCROLL_MS      300
 #define LIST_SCROLL_GAP     8
+/* Rest period after the selected name changes before the marquee starts.
+ * Fast key repeat changes the selection every 90 ms, so holding the key never
+ * starts the scroll; once the selection settles, the name stays readable at
+ * its head for this long before it begins to move. */
+#define MQ_START_HOLD_MS    350
 #define LIST_LINE_W         (UI_SCREEN_W - 32)
 /* Player status row (y=196) geometry: the track-name marquee on the left,
  * the elapsed/duration readout right-aligned on the right.
@@ -90,6 +95,7 @@ typedef enum {
 typedef struct {
     int      ofs;           /* current scroll offset, in characters */
     uint32_t at;            /* timestamp of last step (ms) */
+    uint32_t hold_until;    /* no marquee movement before this tick (ms) */
     char     src[MQ_SRC_LEN];
     bool     scrolling;
 } ui_marquee_t;
