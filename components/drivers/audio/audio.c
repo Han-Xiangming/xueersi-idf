@@ -16,13 +16,18 @@
  * decode and the hardware clock can never run away from each other.
  *
  * The I2S clock is FIXED at init and is NEVER reconfigured for a sample-rate
- * change (decoded PCM is resampled to it in hw_audio_write_pcm instead). The
- * element is created once at init and left RUNNING; pause/resume — NOT
- * disable/enable — gates it (route switch to Bluetooth, end-of-playback park).
- * This removes the out-link stop/start cycle that wedged the ESP32 DMA.
+ * change (decoded PCM is resampled to it in hw_audio_write_pcm instead).
+ * While playing or idle the channel stays RUNNING and auto_clear clocks
+ * digital silence; park / Bluetooth route floods the ring with silence and
+ * then really disables the channel (BCLK + LRCLK stop, MAX98357 enters
+ * clock-loss standby), and the next start preloads the full 48 KB descriptor
+ * ring with zeros before enabling it again.
  *
- * Idle output clocks digital silence through the running element; parking only
- * pauses the writer task to stop BCLK and power the MAX98357 down.
+ * Link self-heal: every I2S write goes through i2s_write_bounded() with a
+ * 4-byte frame-alignment contract (OK / SHORT / MISALIGNED / TIMEOUT /
+ * DISABLED). Short or misaligned writes, a TX EOF stall or a send-queue
+ * overflow mark the link dirty; the writer then rebuilds the channel with a
+ * 30 ms clock-silent gap and a verified full-ring zero preload.
  */
 #define LOG_LOCAL_LEVEL ESP_LOG_INFO    /* keep detailed audio tracing out unless explicitly set to DEBUG at compile time */
 #include "board_config.h"
@@ -37,9 +42,10 @@
 #include "driver/i2s_std.h"   /* i2s_chan_handle_t / i2s_channel_init_std_mode / i2s_gpio_config_t */
 #include "esp_err.h"
 #include "esp_log.h"
-#include "esp_system.h"       /* esp_restart: last resort on unrecoverable I2S link */
+#include "esp_system.h"       /* esp_timer / system helpers (no auto restart) */
 #include "esp_timer.h"
 #include "esp_attr.h"          /* EXT_RAM_BSS_ATTR for the resampler scratch */
+#include "soc/soc_caps.h"      /* SOC_I2S_SUPPORTS_APLL */
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"    /* TaskHandle_t / xTaskCreate / ulTaskNotifyTake / xTaskNotifyGive */
 #include "freertos/ringbuf.h" /* xRingbuffer*: local PCM ring between the DSP and the DMA writer task */
@@ -55,7 +61,27 @@ static const char *TAG = "hw_audio";
 
 /* I2S DMA ring: 12 descriptors x 1024 frames (x 4 bytes/frame, 16-bit
  * stereo) = 48 KB of buffering (~280 ms at 44.1 kHz). */
+/* Upper-bound / fallback only. The driver caps each descriptor buffer at
+ * I2S_DMA_BUFFER_MAX_SIZE (ESP32: DMA_DESCRIPTOR_BUFFER_MAX_SIZE_4B_ALIGNED =
+ * 4092 B), so 1024 stereo frames (4096 B) is silently clamped to 1023 frames:
+ * the real ring is 12 x 4092 = 49104 B, not 49152 B. The runtime value is
+ * read back from i2s_channel_get_info() into s_i2s_ring_bytes. */
 #define I2S_DMA_DESC_NUM    12
+#define I2S_DMA_FRAME_NUM   1024
+#define I2S_DMA_RING_BYTES  (I2S_DMA_DESC_NUM * I2S_DMA_FRAME_NUM * 4U)
+
+/* I2S TX clock source experiment switch (P1).
+ * 0 = I2S_CLK_SRC_DEFAULT (ESP-IDF's PLL_F160M fractional divider, current
+ *     behaviour);
+ * 1 = I2S_CLK_SRC_APLL (44.1 kHz x 256 = 11.2896 MHz synthesized exactly,
+ *     removing fractional-divider edge jitter; MAX98357 BCLK jitter tolerance
+ *     is 0.5 ns RMS).
+ * APLL is shared with other peripherals, so BT/Wi-Fi coexistence and power
+ * draw must be re-measured on hardware before flipping this to 1. Keep
+ * CONFIG_PM_ENABLE off so DFS/light-sleep cannot change the I2S source clock. */
+#ifndef AUDIO_I2S_CLK_SRC_APLL
+#define AUDIO_I2S_CLK_SRC_APLL 0
+#endif
 
 /* Track-switch fade-out: 20 ms cosine ramp over the previous track's PCM still
  * queued in the ring when a hard switch is requested. The seam still needs a
@@ -166,6 +192,8 @@ static uint32_t s_rate = AUDIO_DEFAULT_RATE;
 /* File-scope silence chunk used to prime / re-arm the DMA descriptor ring
  * across a track seam and at park. Must be reachable from i2s_seam_rearm(). */
 static int16_t s_seam_silence[256 * 2];
+_Static_assert(sizeof(s_seam_silence) % 4 == 0,
+               "s_seam_silence must be a whole number of 4-byte I2S frames");
 
 /* The I2S bus runs at ONE FIXED rate (s_rate) for the whole session: decoded
  * PCM is resampled to it in hw_audio_write_pcm, so a rate change NEVER
@@ -277,13 +305,38 @@ static uint32_t s_wr_stalls;
 
 /* I2S link fault detection / recovery (writer task is the sole owner).
  * A bit-shifted / wedged TX out-link produces continuous "滋滋滋" static and
- * persists across stop+play until the channel is rebuilt. Consecutive DMA
- * write timeouts (50 ms each) trip a full channel teardown + re-init; the
- * reset in i2s_channel_enable() (i2s_hal_tx_reset + gdma_reset + TX FIFO
- * flush) is the only way to clear a misaligned out-link in firmware. */
-#define AUDIO_LINK_FAIL_LIMIT 4
+ * persists across stop+play until the channel is rebuilt. Two fault detectors
+ * feed the graded recovery (see audio_recover_link):
+ *   1. consecutive DMA write timeouts (AUDIO_LINK_FAIL_LIMIT): the DMA is not
+ *      consuming at all;
+ *   2. the write contract in i2s_write_bounded(): a short or misaligned write
+ *      sets s_link_dirty at once. i2s_channel_write() returning ESP_OK only
+ *      means the DMA buffer accounting succeeded, NOT that BCLK/LRCK/DIN
+ *      carried correct frames, so the return code alone cannot prove health;
+ *   3. TX ISR EOF health: EOF events must keep arriving while the channel
+ *      streams; one stall is a grace window (L0 zero fill), a second
+ *      consecutive stall marks the link dirty. on_send_q_ovf is only counted
+ *      (it means "writer behind DMA = underrun", not a link fault).
+ * Recovery levels: L0 zero-fill grace -> L1 full-ring silence re-arm (no
+ * clock stop) -> L2 controlled clock stop + rebuild (BCLK/LRCLK held low for
+ * AUDIO_REBUILD_GAP_MS so the MAX98357 sees a real clock loss, then re-create
+ * + init + full ring zero preload + enable; rate limited) -> L3 degrade
+ * (abandon the link, never auto-restart: audio disabled until a manual
+ * restart). The channel clock is NEVER stopped on pause / park / BT route. */
+#define AUDIO_LINK_FAIL_LIMIT     4
+#define AUDIO_REBUILD_GAP_MS      100          /* BCLK/LRCLK low time in a rebuild */
+#define AUDIO_REBUILD_MIN_GAP_MS  5000         /* rate limit between rebuilds */
+#define AUDIO_REBUILD_WIN_US      60000000LL   /* 60 s rebuild window */
+#define AUDIO_REBUILD_WIN_MAX     3            /* rebuilds per window before L3 */
 static uint32_t s_link_fail_streak;
-static uint32_t s_recover_attempts;
+static uint32_t s_link_rebuilds;         /* cumulative rebuilds (stats) */
+static volatile bool s_link_dirty;       /* contract/health fault: rebuild at safe point */
+static volatile bool s_link_rebuilding;  /* producer returns STALLED while set */
+static volatile bool s_audio_degraded;   /* L3: link abandoned; manual restart needed */
+static int64_t  s_last_rebuild_us;       /* start time of the last L2 rebuild */
+static int64_t  s_rebuild_win_t0_us;     /* start of the current rebuild window */
+static uint32_t s_rebuild_win_count;     /* rebuilds inside the current window */
+static uint32_t s_eof_grace;             /* L0: one grace window per EOF stall */
 static volatile uint32_t s_writer_beat;
 
 uint32_t hw_audio_writer_beat(void)
@@ -297,9 +350,128 @@ uint32_t hw_audio_writer_beat(void)
 #define I2S_SLOW_WRITE_US      30000
 static uint32_t s_i2s_write_fails;
 static uint32_t s_i2s_slow_writes;
+static uint32_t s_i2s_short_writes;       /* w < len or misaligned writes */
+static uint32_t s_i2s_dropped_blocks;     /* PCM blocks lost to a write fault */
 static volatile int64_t s_last_i2s_write_dur_us;
 static int64_t s_i2s_fail_log_us;
 static int64_t s_i2s_slow_log_us;
+
+/* TX ISR health counters (on_sent / on_send_q_ovf). Both callbacks run from
+ * the GDMA ISR and CONFIG_I2S_ISR_IRAM_SAFE=y is on, so they MUST be
+ * IRAM_ATTR. Registered while the channel is READY (ESP-IDF refuses to change
+ * DMA callbacks once RUNNING). */
+#define AUDIO_LINK_HEALTH_WIN_US 500000
+static volatile uint32_t s_tx_eof_count;
+static volatile uint32_t s_tx_q_ovf_count;
+static bool s_tx_cb_ok;
+static int64_t  s_health_t0_us;
+static uint32_t s_health_eof_ref;
+static uint32_t s_health_ovf_ref;
+static uint32_t s_eof_stalls;
+static uint32_t s_q_ovf_events;
+static int64_t  s_q_ovf_log_us;
+static uint32_t s_underrun_total;
+static bool s_pause_rearmed;             /* one-shot per pause episode */
+/* Real TX DMA ring size in bytes (desc_num x clamped buf_size), refreshed on
+ * every audio_open_channel(). Owner: i2s_writer_task / init. */
+static size_t s_i2s_ring_bytes = I2S_DMA_RING_BYTES;
+/* Driver-reported clock frequencies, refreshed on channel open/enable and
+ * exposed through hw_audio_link_stats() for field diagnostics. */
+static uint32_t s_i2s_bclk_hz;
+static uint32_t s_i2s_sclk_hz;
+
+static bool IRAM_ATTR audio_tx_sent_cb(i2s_chan_handle_t handle,
+                                       i2s_event_data_t *evt, void *ctx)
+{
+    (void)handle; (void)evt; (void)ctx;
+    s_tx_eof_count++;
+    return false;
+}
+
+static bool IRAM_ATTR audio_tx_q_ovf_cb(i2s_chan_handle_t handle,
+                                        i2s_event_data_t *evt, void *ctx)
+{
+    (void)handle; (void)evt; (void)ctx;
+    s_tx_q_ovf_count++;
+    return false;
+}
+
+static void audio_health_reset(void)
+{
+    s_health_t0_us = esp_timer_get_time();
+    s_health_eof_ref = s_tx_eof_count;
+    s_health_ovf_ref = s_tx_q_ovf_count;
+}
+
+/* While the channel streams, TX EOF events arrive once per descriptor
+ * (~23 ms at 44.1 kHz). No EOF for a whole 500 ms window marks the link dirty
+ * so the writer rebuilds it. on_send_q_ovf is NOT a corruption signal: per
+ * esp_driver_i2s the TX EOF ISR fires it when msg_queue (free buffers) is
+ * still full when a descriptor finishes, i.e. the writer has not taken or
+ * refilled any buffer (writer stall / underrun). The ISR then drops one
+ * already-cleared free buffer and re-queues the finished (auto_cleared) one,
+ * so the pool count stays consistent. Counting it as a fault would rebuild,
+ * therefore only counted and rate-limited logged here. Only called on the
+ * streaming path: a parked/idle channel keeps clocking zeros; no EOF is
+ * expected from the ISR only if the DMA is wedged, which is what the grace
+ * window below watches. */
+static void audio_prime_silence(void);
+
+static void audio_health_check(void)
+{
+    if (s_i2s_chan == NULL || s_i2s_disabled || !s_tx_cb_ok) {
+        return;
+    }
+    int64_t now = esp_timer_get_time();
+    if (now - s_health_t0_us < AUDIO_LINK_HEALTH_WIN_US) {
+        return;
+    }
+    uint32_t eof = s_tx_eof_count;
+    uint32_t ovf = s_tx_q_ovf_count;
+    const bool eof_stalled = (eof == s_health_eof_ref);
+    const bool q_ovf_rose = (ovf != s_health_ovf_ref);
+    s_health_t0_us = now;
+    s_health_eof_ref = eof;
+    s_health_ovf_ref = ovf;
+    if (eof_stalled) {
+        s_eof_stalls++;
+    }
+    if (q_ovf_rose) {
+        s_q_ovf_events++;
+        if (now - s_q_ovf_log_us >= 1000000) {
+            s_q_ovf_log_us = now;
+            ESP_LOGW(TAG,
+                     "[AUDIO] TX starved: on_send_q_ovf=%u (eof=%u, "
+                     "underruns=%u); writer behind DMA, not a link fault",
+                     (unsigned)ovf, (unsigned)eof,
+                     (unsigned)s_underrun_total);
+        }
+    }
+    if (eof_stalled) {
+        if (s_eof_grace == 0) {
+            /* L0: one grace window. A single silent window can be a slow SD
+             * read or a cache-off flash burst on the other core, not a wedge;
+             * top the ring up with zeros and watch one more window before
+             * declaring the link dirty. */
+            s_eof_grace = 1;
+            ESP_LOGW(TAG,
+                     "[AUDIO] TX health stall (1st window, no EOF for %u ms, "
+                     "eof=%u, ovf=%u); zero-fill grace, watching one more",
+                     (unsigned)(AUDIO_LINK_HEALTH_WIN_US / 1000),
+                     (unsigned)eof, (unsigned)ovf);
+            audio_prime_silence();
+            return;
+        }
+        ESP_LOGE(TAG,
+                 "[AUDIO] TX health fault: no EOF for %u ms x2 (eof=%u, "
+                 "ovf=%u); scheduling rebuild",
+                 (unsigned)(AUDIO_LINK_HEALTH_WIN_US / 1000),
+                 (unsigned)eof, (unsigned)ovf);
+        s_link_dirty = true;
+        return;
+    }
+    s_eof_grace = 0;   /* EOFs arriving again: clear the grace state */
+}
 
 /* Bytes currently sitting in the PCM ring: pushed by hw_audio_write_pcm(),
  * pulled by the writer task. This is how much decoded audio is still queued
@@ -334,13 +506,13 @@ static portMUX_TYPE s_ring_lock = portMUX_INITIALIZER_UNLOCKED;
 static uint32_t s_stress_events;
 static int64_t  s_stress_win_us;
 static uint32_t s_early_warnings;
-static uint32_t s_underrun_total;
 
 /* Direct bounded silence fill (no i2s_write_bounded) so the early-warning
- * path can be called from inside a failed write without recursing. */
+ * path can be called from inside a failed write without recursing. The write
+ * contract still applies: a short / misaligned fill marks the link dirty. */
 static void audio_prime_silence(void)
 {
-    if (s_i2s_chan == NULL) {
+    if (s_i2s_chan == NULL || s_i2s_disabled) {
         return;
     }
     for (int i = 0; i < 4; ++i) {
@@ -348,6 +520,11 @@ static void audio_prime_silence(void)
         if (i2s_channel_write(s_i2s_chan, s_seam_silence,
                               sizeof(s_seam_silence), &w,
                               pdMS_TO_TICKS(20)) != ESP_OK) {
+            break;
+        }
+        if (w != sizeof(s_seam_silence) || (w & 3U) != 0) {
+            s_i2s_short_writes++;
+            s_link_dirty = true;
             break;
         }
     }
@@ -381,13 +558,23 @@ static void audio_note_link_stress(int64_t now_us)
 
 void hw_audio_link_stats(uint32_t *underruns, uint32_t *slow_writes,
                          uint32_t *write_fails, uint32_t *early_warnings,
-                         uint32_t *recoveries)
+                         uint32_t *recoveries, uint32_t *short_writes,
+                         uint32_t *tx_eof, uint32_t *send_q_ovf,
+                         uint32_t *bclk_hz, uint32_t *sclk_hz,
+                         uint32_t *ring_bytes, uint32_t *degraded)
 {
     if (underruns)      *underruns      = s_underrun_total;
     if (slow_writes)    *slow_writes    = s_i2s_slow_writes;
     if (write_fails)    *write_fails    = s_i2s_write_fails;
     if (early_warnings) *early_warnings = s_early_warnings;
-    if (recoveries)     *recoveries     = s_recover_attempts;
+    if (recoveries)     *recoveries     = s_link_rebuilds;
+    if (short_writes)   *short_writes   = s_i2s_short_writes;
+    if (tx_eof)         *tx_eof         = s_tx_eof_count;
+    if (send_q_ovf)     *send_q_ovf     = s_tx_q_ovf_count;
+    if (bclk_hz)        *bclk_hz        = s_i2s_bclk_hz;
+    if (sclk_hz)        *sclk_hz        = s_i2s_sclk_hz;
+    if (ring_bytes)     *ring_bytes     = (uint32_t)s_i2s_ring_bytes;
+    if (degraded)       *degraded       = s_audio_degraded ? 1U : 0U;
 }
 
 /* Diagnostic-only consumer state. These used to be static locals inside the
@@ -1018,6 +1205,16 @@ static void audio_dsp_reset(void)
  * (a few mA). That is the deliberate trade for not gambling on the out-link.
  * The channel is still parked when the speaker is genuinely not in use for a
  * long time — i.e. when the route switches to Bluetooth.
+ *
+ * UPDATE (link self-heal hardening, non-hardware policy): the channel clock
+ * is NEVER stopped on pause, park or Bluetooth route. BCLK/LRCLK keep running
+ * and the descriptor ring is overwritten with silence (i2s_seam_rearm); the
+ * writer then blocks until the next resume. This removes the stop/start
+ * window in which the MAX98357 can sample BCLK alive with LRCLK stopped or
+ * late and lock into a DC output. The ONLY clock stop is the controlled L2
+ * rebuild (teardown -> AUDIO_REBUILD_GAP_MS of BCLK/LRCLK low -> re-init ->
+ * full ring zero preload -> enable), which is rate limited and, after too
+ * many failures, degrades the link (L3) instead of restarting the SoC.
  * ------------------------------------------------------------------------- */
 
 /* Mark/unmark the MP3 player as the owner of the I2S bus. On claim only the
@@ -1073,24 +1270,21 @@ void hw_audio_set_player_active(bool active)
     }
 }
 
-/* Really stop playback: pause the DMA writer task. This stops BCLK and
- * powers the MAX98357 down — but does NOT disable/rebuild the I2S channel, so
- * there is no out-link stop/start cycle that could wedge the ESP32 DMA. The
- * writer is resumed by the next hw_audio_set_player_active(true) (or by a
- * route switch back to the speaker).
- *
+/* Stop feeding the DAC (park). The writer drops queued PCM, overwrites the
+ * still-running descriptor ring with silence and blocks — it does NOT disable
+ * the channel (BCLK/LRCLK keep clocking zeros; see the block comment above).
  * Call this ONLY when audio is genuinely finished — when the decode loop exits
- * (stop / watchdog / give-up). It is deliberately NOT called on pause or
- * between tracks. */
+ * (stop / watchdog / give-up). The writer is resumed by the next
+ * hw_audio_set_player_active(true) (or by a route switch back to the speaker). */
 void hw_audio_park(void)
 {
-    /* 暂停 writer:BCLK 停,MAX98357 休眠。Ring 中残留由 writer 在 pause 前自然
-       排空;下次播放 resume 即干净。不再 disable/重建 I2S。 */
+    /* 停止 writer:writer 丢弃队列 PCM、全环静音覆盖后阻塞等待,不关闭通道——BCLK/LRCLK
+       持续输出零帧,功放不会看到被撕裂的时钟序列。下次播放只需写入 PCM,无需重新 enable。 */
     s_parked = true;
     if (s_i2s_task != NULL) {
         xTaskNotifyGive(s_i2s_task);
     }
-    ESP_LOGD(TAG, "I2S parked (writer paused)");
+    ESP_LOGD(TAG, "I2S parked (writer muted, clock kept running)");
 }
 
 bool hw_audio_is_ready(void)
@@ -1098,17 +1292,50 @@ bool hw_audio_is_ready(void)
     return s_ready && (s_i2s_chan != NULL);
 }
 
-/* Bounded I2S DMA write. Returns true on success, false on timeout.
+/* L3 status: the I2S link was abandoned after repeated failed rebuilds and
+ * audio is disabled until a manual restart. The app can show a hint/toast. */
+bool hw_audio_link_degraded(void)
+{
+    return s_audio_degraded;
+}
+
+/* Result of one bounded I2S DMA write. Callers must not treat "no error" as
+ * "the bytes went out correctly": i2s_channel_write() returning ESP_OK only
+ * means the DMA buffer accounting succeeded. */
+typedef enum {
+    I2S_WR_OK = 0,        /* len bytes accepted, frame aligned */
+    I2S_WR_SHORT,         /* ESP_OK but w < len: tail was dropped (gap) */
+    I2S_WR_MISALIGNED,    /* len % 4 != 0 or w % 4 != 0: alignment lost */
+    I2S_WR_TIMEOUT,       /* DMA did not consume within 50 ms */
+    I2S_WR_DISABLED,      /* channel parked/disabled: call is a no-op */
+} i2s_wr_result_t;
+
+/* Bounded I2S DMA write with a 4-byte frame-alignment contract.
  *
  * The DMA writer task is NOT task-WDT monitored, so an infinite-block
  * i2s_channel_write() (a wedged out-link) froze playback with NO log and NO
  * reboot — the "press play, totally stuck" symptom. A bounded write instead
- * surfaces a wedged DMA as a logged stall (and retries next loop, which self-
- * heals a transient credit hiccup). A descriptor frees every ~23 ms at 44.1 kHz,
- * so a 50 ms timeout covers normal back-pressure and only trips on a real wedge.
- * On failure the caller keeps ownership of `data` (it must return/drop it). */
-static bool i2s_write_bounded(const void *data, size_t len)
+ * surfaces a wedged DMA as a logged stall (and retries next loop). A descriptor
+ * frees every ~23 ms at 44.1 kHz, so a 50 ms timeout covers normal back-pressure
+ * and only trips on a real wedge.
+ *
+ * Contract: stereo 16-bit frame = 4 bytes, so every write must be a whole
+ * number of frames, in and out. A short write (w < len) counts as an underrun
+ * and must NOT clear the failure streak; a misaligned write (w % 4 != 0 or
+ * len % 4 != 0) shifts every later sample and sets s_link_dirty so the writer
+ * rebuilds the channel at the next safe point. */
+static i2s_wr_result_t i2s_write_bounded(const void *data, size_t len)
 {
+    if (s_i2s_chan == NULL || s_i2s_disabled) {
+        return I2S_WR_DISABLED;
+    }
+    if (len == 0 || (len & 3U) != 0) {
+        s_i2s_short_writes++;
+        s_link_dirty = true;
+        ESP_LOGE(TAG, "[AUDIO] misaligned i2s write refused: len=%u",
+                 (unsigned)len);
+        return I2S_WR_MISALIGNED;
+    }
     size_t w = 0;
     int64_t t0 = esp_timer_get_time();
     esp_err_t rc = i2s_channel_write(s_i2s_chan, data, len, &w,
@@ -1120,10 +1347,10 @@ static bool i2s_write_bounded(const void *data, size_t len)
     s_last_i2s_write_dur_us = dur_us;
     taskEXIT_CRITICAL(&s_ring_lock);
 
-    if (rc == ESP_OK) {
+    if (rc == ESP_OK && w == len && (w & 3U) == 0) {
         s_wr_stalls = 0;
         s_link_fail_streak = 0;
-        if (dur_us > I2S_SLOW_WRITE_US || w < len) {
+        if (dur_us > I2S_SLOW_WRITE_US) {
             s_i2s_slow_writes++;
             if (now_us - s_i2s_slow_log_us > 1000000) {
                 ESP_LOGW(TAG,
@@ -1135,7 +1362,41 @@ static bool i2s_write_bounded(const void *data, size_t len)
                 s_i2s_slow_log_us = now_us;
             }
         }
-        return true;
+        return I2S_WR_OK;
+    }
+
+    if (rc == ESP_OK && (w & 3U) != 0) {
+        /* The driver advanced the DMA write cursor to a half-frame boundary;
+         * every later sample is shifted (the "滋滋滋" class of fault). */
+        s_i2s_short_writes++;
+        s_i2s_write_fails++;
+        s_link_dirty = true;
+        ESP_LOGE(TAG,
+                 "[AUDIO] misaligned i2s write: len=%u written=%u; "
+                 "rebuild scheduled",
+                 (unsigned)len, (unsigned)w);
+        return I2S_WR_MISALIGNED;
+    }
+
+    if (rc == ESP_OK) {
+        /* Short write: the tail bytes were dropped = audible gap. Do NOT
+         * clear the fail streak (only a full aligned write is healthy); keep
+         * counting so repeated short writes still reach a rebuild. */
+        s_i2s_short_writes++;
+        s_link_fail_streak++;
+        if (s_player_active) {
+            audio_note_link_stress(now_us);
+        }
+        if (s_i2s_write_fails <= 3 || now_us - s_i2s_fail_log_us > 1000000) {
+            ESP_LOGE(TAG,
+                     "[WRDBG] short i2s write: len=%u written=%u dur=%lld us "
+                     "streak=%u short=%u",
+                     (unsigned)len, (unsigned)w, (long long)dur_us,
+                     (unsigned)s_link_fail_streak,
+                     (unsigned)s_i2s_short_writes);
+            s_i2s_fail_log_us = now_us;
+        }
+        return I2S_WR_SHORT;
     }
 
     s_i2s_write_fails++;
@@ -1157,29 +1418,18 @@ static bool i2s_write_bounded(const void *data, size_t len)
     if (s_player_active) {
         audio_note_link_stress(now_us);
     }
-    return false;
+    return I2S_WR_TIMEOUT;
 }
 
 /* Seam re-arm: overwrite the whole TX descriptor ring with silence WHILE the
- * channel is still ENABLED, then disable+enable to restart the out-link, then
- * a short silence prime. Order matters: ESP-IDF documents i2s_channel_disable()
- * as only stopping BCLK/WS — it does NOT flush the TX descriptor queue. With
- * the old order (disable+enable first, then a 2 KB prime) the re-enabled DMA
- * replayed stale descriptors still holding the previous track's PCM — exactly
- * the reported "上一首残音". Writing a full ring of silence up front makes
- * every descriptor silent before the re-arm can replay them.
- *
- * No clock reset: i2s_channel_disable()/enable() bounces BCLK/LRCK and makes
- * the MAX98357 (a clock-driven class-D amp with no mute pin) emit a ~20 ms
- * broadband "pop" at EVERY seam — inaudible under music but clearly heard in
- * a track's silent tail. With auto_clear=true the link keeps clocking and
- * replays whatever is in the descriptor ring, so flooding it with silence is
- * sufficient to hand the next chunk to the DMA. (The old "second song dead"
- * that motivated the disable was an ADF-era credit-queue issue; i2s_std on
- * IDF v6.1 does not have it.)
- * The full overwrite costs ~280 ms of writer time, so both synchronous flush
- * callers wait long enough (400 ms) before the decode loop starts writing the
- * new track — that is what keeps the PCM ring from overflowing at the seam. */
+ * channel keeps running (no clock reset). With auto_clear=true the DMA keeps
+ * replaying the descriptor ring, so flooding it with silence is all that is
+ * needed to hand the next chunk to the DMA. There is deliberately NO
+ * disable/enable here: that bounces BCLK/LRCK, makes the amp pop, and opens
+ * the torn-clock window that can lock the MAX98357 into DC. The full
+ * overwrite costs ~280 ms of writer time, so the synchronous flush callers
+ * wait long enough (400 ms) before the decode loop starts writing the new
+ * track — that is what keeps the PCM ring from overflowing at the seam. */
 static void i2s_seam_rearm(void)
 {
     if (s_i2s_chan == NULL || s_i2s_disabled) {
@@ -1189,15 +1439,41 @@ static void i2s_seam_rearm(void)
      * ring, so any descriptor skipped here comes back as the previous track's
      * tail. No disable/enable — that bounces BCLK and makes the amp pop. */
     size_t overwritten = 0;
-    const size_t ring_bytes = I2S_DMA_DESC_NUM * 1024U * 4U;
+    const size_t ring_bytes = s_i2s_ring_bytes;
     while (overwritten < ring_bytes) {
-        if (!i2s_write_bounded(s_seam_silence, sizeof(s_seam_silence))) {
+        if (i2s_write_bounded(s_seam_silence, sizeof(s_seam_silence))
+                != I2S_WR_OK) {
             break;   /* stalled link: cannot guarantee a clean seam */
         }
         overwritten += sizeof(s_seam_silence);
     }
+    if (overwritten < ring_bytes) {
+        /* Incomplete overwrite: the ring may still hold old PCM. Do not
+         * pretend the seam is clean — mark the link dirty so the writer
+         * rebuilds it at the next safe point. */
+        ESP_LOGE(TAG,
+                 "[AUDIO] seam re-arm incomplete: %u/%u B; link marked dirty",
+                 (unsigned)overwritten, (unsigned)ring_bytes);
+        s_link_dirty = true;
+        return;
+    }
     ESP_LOGW(TAG, "[AUDIO] seam re-arm: overwrite %u B (no clock reset)",
              (unsigned)overwritten);
+}
+
+/* Drop everything queued in the PCM ring (stale / corrupted epoch) and reset
+ * the pending-bytes accounting. Writer task only. */
+static void audio_drop_ring_items(void)
+{
+    if (s_pcm_rb != NULL) {
+        uint8_t *it; size_t len;
+        while ((it = (uint8_t *)xRingbufferReceive(s_pcm_rb, &len, 0)) != NULL) {
+            vRingbufferReturnItem(s_pcm_rb, it);
+        }
+    }
+    taskENTER_CRITICAL(&s_ring_lock);
+    s_ring_bytes = 0;
+    taskEXIT_CRITICAL(&s_ring_lock);
 }
 
 /* Create the I2S output with ESP-IDF's i2s_std — no ADF. Codec-less: the
@@ -1220,19 +1496,27 @@ static void i2s_writer_task(void *arg)
      * slow-but-adequate 4 KB read on 48 kHz tracks. */
     static uint32_t s_underruns = 0;
     static int64_t  s_underrun_log_us = 0;
-    /* Rearm-at-pause is a one-shot per pause episode. Every wake-up used to
-     * redo it (~300 ms of prio-8 silence writes + a disable/enable on the
-     * out-link), and a notification that arrives WHILE the rearm runs makes
-     * ulTaskNotifyTake() return immediately -> two rearms back to back on every
-     * A2DP route switch ("seam re-arm" logged twice, 300 ms apart). Reset when
-     * the writer is streaming again, so the next park/BT pause rearms once. */
-    bool pause_rearmed = false;
+    /* Rearm-at-pause is a one-shot per pause episode (file-scope so the link
+     * rebuild can reset it). Every wake-up used to redo it (~300 ms of prio-8
+     * silence writes), and a notification that arrives WHILE the rearm runs
+     * makes ulTaskNotifyTake() return immediately -> two rearms back to back
+     * on every A2DP route switch ("seam re-arm" logged twice, 300 ms apart). */
     for (;;) {
         s_writer_beat++;
+        if (s_audio_degraded) {
+            /* L3: the link was abandoned after repeated failed rebuilds. Keep
+             * the task alive (beat) but never touch the dead channel; the
+             * producer sees s_i2s_chan == NULL and gets AUDIO_WRITE_STALLED. */
+            vTaskDelay(pdMS_TO_TICKS(100));
+            continue;
+        }
         /* A wedged / bit-shifted I2S out-link persists across stop+play;
-         * rebuild the channel from scratch after a streak of write timeouts. */
-        if (s_link_fail_streak >= AUDIO_LINK_FAIL_LIMIT) {
+         * rebuild the channel after a write-timeout streak OR on any contract
+         * / TX-health fault (short/misaligned write, stalled TX EOF). See the
+         * fault block above. */
+        if (s_link_dirty || s_link_fail_streak >= AUDIO_LINK_FAIL_LIMIT) {
             audio_recover_link();
+            continue;
         }
         if (s_flush_req) {
             /* Capture the generation this flush will satisfy. A newer request
@@ -1269,13 +1553,19 @@ static void i2s_writer_task(void *arg)
                     if (keep < n) {
                         n = keep;   /* rest of this item is dropped below */
                     }
+                    /* Whole L/R frames only (2 int16 = one 4-byte DMA frame):
+                     * an odd sample count would end the write half-way through
+                     * a frame and shift every later sample. */
+                    n &= ~(size_t)1U;
                     for (size_t k = 0; k < n; k++) {
                         size_t fr = fade_frames + k / 2;   /* L/R share a frame */
                         int32_t g = s_fade_cos_q15[(fr * FADE_OUT_STEPS) / FADE_OUT_FRAMES];
                         p[k] = (int16_t)(((int32_t)p[k] * g) >> 15);
                     }
                     fade_frames += n / 2;
-                    i2s_write_bounded(f_it, n * 2);   /* write only the faded part */
+                    if (n > 0) {
+                        i2s_write_bounded(f_it, n * 2);   /* faded part only */
+                    }
                     vRingbufferReturnItem(s_pcm_rb, f_it);
                 }
                 ESP_LOGW(TAG, "[AUDIO] seam fade-out: %u frames ramped to zero",
@@ -1309,12 +1599,10 @@ static void i2s_writer_task(void *arg)
                  * out-link so the next track's PCM is actually picked up. */
                 i2s_seam_rearm();
             }
-            /* i2s_seam_rearm() first floods the ENABLED ring with silence (so
-             * no stale descriptor survives) and then does disable()+enable()
-             * to restart the out-link (a drain-only seam left track2 dead on
-             * this build). Both are required: ESP-IDF documents disable() as
-             * only stopping BCLK/WS, so a re-arm alone replays old PCM. See
-             * i2s_seam_rearm() for details. */
+            /* i2s_seam_rearm() overwrites the ENABLED ring with silence while
+             * the DMA keeps running (no disable/enable: the clock is never
+             * stopped here). That kills any previous-track PCM left in the
+             * descriptors ahead of the current pointer. */
             int64_t flush_done_us = esp_timer_get_time();
             int64_t last_dma_us;
             taskENTER_CRITICAL(&s_ring_lock);
@@ -1396,25 +1684,38 @@ static void i2s_writer_task(void *arg)
                  * playback is active and the normal loop must pull the ring. */
                 continue;
             }
-            /* Reset + prime the DMA descriptor ring at park / on the Bluetooth
-             * route (once per pause episode — the notify wake-up re-enters this
-             * branch at most once per track start). i2s_seam_rearm()
-             * does a disable+enable (which re-initialises the descriptor queue on
-             * the i2s_std driver) followed by a SHORT silence prime. The pending
-             * PCM was already dropped and I2S_DMA_DRAIN_MS waited out the DMA
-             * tail above, so no previous-track audio survives to leak as
-             * "上一首残音". The channel is then left RUNNING but this task blocks
-             * below, so the DMA idles and BCLK stops — the amp powers down. (The
-             * old comment warning that disable() "wedges the out-link" referred
-             * to the ADF I2S driver, not i2s_std.) */
-            if (!pause_rearmed) {
-                i2s_seam_rearm();
-                pause_rearmed = true;
+            /* One-shot per pause episode: overwrite the still-running ring
+             * with silence. The channel is deliberately LEFT RUNNING — BCLK
+             * and LRCLK never stop outside a controlled L2 rebuild. A clock
+             * stop/start is what lets the MAX98357 sample a torn frame (BCLK
+             * alive while LRCLK is stopped or late) and lock into a DC output;
+             * holding the clock up with the ring full of zeros gives the amp
+             * true digital silence and auto_clear keeps it silent while the
+             * writer blocks below. */
+            if (!s_pause_rearmed) {
+                if (!s_i2s_disabled) {
+                    i2s_seam_rearm();
+                    if (s_link_dirty) {
+                        /* Re-arm could not cover the ring: rebuild first. */
+                        continue;
+                    }
+                }
+                s_pause_rearmed = true;
+                ESP_LOGI(TAG,
+                         "[AUDIO] I2S idle: %u B silence, clock kept running "
+                         "(BCLK/LRCLK never stopped)",
+                         (unsigned)s_i2s_ring_bytes);
             }
             ulTaskNotifyTake(pdTRUE, portMAX_DELAY);  /* wait for resume / flush */
             continue;
         }
-        pause_rearmed = false;   /* streaming again: next pause rearms once */
+        s_pause_rearmed = false;   /* streaming again: next pause rearms once */
+        /* TX health: EOF events must keep arriving while streaming and the
+         * send queue must not overflow; otherwise mark dirty -> rebuild. */
+        audio_health_check();
+        if (s_link_dirty) {
+            continue;
+        }
         /* Pull PCM from the ring; on underrun, emit silence to keep BCLK alive. */
         uint8_t *item = (uint8_t *)xRingbufferReceiveUpTo(
                             s_pcm_rb, &written, pdMS_TO_TICKS(20),
@@ -1449,8 +1750,16 @@ static void i2s_writer_task(void *arg)
                         s_post_peak = a;
                     }
                 }
-                if (i2s_write_bounded(item, written)) {
-                    s_recover_attempts = 0;   /* sustained healthy streaming */
+                i2s_wr_result_t wr = i2s_write_bounded(item, written);
+                if (wr == I2S_WR_OK) {
+                    s_eof_grace = 0;   /* real audio is flowing again */
+                } else if (wr != I2S_WR_DISABLED) {
+                    /* The block did not reach the DMA intact (timeout / short
+                     * / misaligned). The ringbuf owns its memory and the item
+                     * is returned right below, so it cannot be retried; count
+                     * the loss honestly instead of treating the write as
+                     * healthy. Repeated faults trip the rebuild. */
+                    s_i2s_dropped_blocks++;
                 }
                 vRingbufferReturnItem(s_pcm_rb, item);
                 s_w_chunks++;
@@ -1492,13 +1801,15 @@ static void i2s_writer_task(void *arg)
     }
 }
 
-/* Create + enable the i2s_std TX channel. Called once at init and again by
- * audio_recover_link() after tearing down a wedged out-link. */
+/* Create + configure the i2s_std TX channel (state READY, NOT yet enabled).
+ * Called once at init and again by audio_recover_link() after tearing down a
+ * wedged out-link. The caller enables it via audio_enable_preloaded(), which
+ * first fills the whole descriptor ring with zeros. */
 static esp_err_t audio_open_channel(void)
 {
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
     chan_cfg.dma_desc_num  = I2S_DMA_DESC_NUM;
-    chan_cfg.dma_frame_num = 1024;
+    chan_cfg.dma_frame_num = I2S_DMA_FRAME_NUM;
     /* CRITICAL fix for "auto-advance silent / next track dead after a seam":
      * this is the real .auto_clear the architecture comment (top of file) claims
      * is in place but was never actually set. In this IDF (v6.1) auto_clear lives
@@ -1508,8 +1819,7 @@ static esp_err_t audio_open_channel(void)
      * is silent (or, if we tore the channel to recover, I2S0 stays wedged). With it
      * ON, the driver memsets each TX descriptor after send (see i2s_dma_tx_callback
      * in esp_driver_i2s/i2s_common.c), so the out-link keeps looping silence while
-     * idle and a new i2s_channel_write() is picked up immediately. No channel
-     * stop/start, no DMA wedge, seamless auto-advance. */
+     * idle and a new i2s_channel_write() is picked up immediately. */
     chan_cfg.auto_clear = true;
     esp_err_t rc = i2s_new_channel(&chan_cfg, &s_i2s_chan, NULL);
     if (rc != ESP_OK) {
@@ -1519,8 +1829,11 @@ static esp_err_t audio_open_channel(void)
     i2s_std_config_t std_cfg = {
         .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(s_rate),
         /* MAX98357 is a codec-less Class-D DAC that expects standard Philips
-         * I2S. MSB/left-justified shifts every sample by one BCLK -> "滋滋滋"
-         * static while real PCM still reaches the DMA (post_peak > 0). */
+         * I2S (part number A). MSB/left-justified (part number B) shifts every
+         * sample by one BCLK -> "滋滋滋" static while real PCM still reaches
+         * the DMA (post_peak > 0). 16-bit stereo at 44.1 kHz is on the
+         * MAX98357A supported list (8/16/32/44.1/48/88.2/96 kHz).
+         * s_rate is fixed for the session; decoded PCM is resampled to it. */
         .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(16, I2S_SLOT_MODE_STEREO),
         .gpio_cfg = {
             .mclk = I2S_GPIO_UNUSED,
@@ -1530,6 +1843,9 @@ static esp_err_t audio_open_channel(void)
             .din  = I2S_GPIO_UNUSED,
         },
     };
+#if AUDIO_I2S_CLK_SRC_APLL && defined(SOC_I2S_SUPPORTS_APLL) && SOC_I2S_SUPPORTS_APLL
+    std_cfg.clk_cfg.clk_src = I2S_CLK_SRC_APLL;
+#endif
     rc = i2s_channel_init_std_mode(s_i2s_chan, &std_cfg);
     if (rc != ESP_OK) {
         ESP_LOGE(TAG, "[AUDIO] i2s_channel_init_std_mode failed: %s",
@@ -1538,14 +1854,97 @@ static esp_err_t audio_open_channel(void)
         s_i2s_chan = NULL;
         return rc;
     }
-    rc = i2s_channel_enable(s_i2s_chan);   /* BCLK starts; writer task feeds DMA */
-    if (rc != ESP_OK) {
-        ESP_LOGE(TAG, "[AUDIO] i2s_channel_enable failed: %s", esp_err_to_name(rc));
-        i2s_del_channel(s_i2s_chan);
-        s_i2s_chan = NULL;
-        return rc;
+    /* Read back what the driver actually allocated: on ESP32 each descriptor
+     * buffer is capped at 4092 B (I2S_DMA_BUFFER_MAX_SIZE), so 1024 frames
+     * become 1023 and the ring is 49104 B, not the 49152 B compile-time
+     * upper bound. Preload/seam accounting must match the real ring or a
+     * full preload can never be verified. */
+    i2s_chan_info_t info;
+    memset(&info, 0, sizeof(info));
+    if (i2s_channel_get_info(s_i2s_chan, &info) == ESP_OK &&
+        info.total_dma_buf_size > 0) {
+        s_i2s_ring_bytes = info.total_dma_buf_size;
+        s_i2s_bclk_hz = info.bclk_hz;
+        s_i2s_sclk_hz = info.sclk_hz;
+    } else {
+        s_i2s_ring_bytes = I2S_DMA_RING_BYTES;
     }
+    ESP_LOGI(TAG,
+             "[AUDIO] I2S TX ring: desc=%u buf=%u B total=%u B",
+             (unsigned)I2S_DMA_DESC_NUM,
+             (unsigned)(s_i2s_ring_bytes / I2S_DMA_DESC_NUM),
+             (unsigned)s_i2s_ring_bytes);
+    /* Register TX ISR callbacks while the channel is READY: ESP-IDF refuses
+     * to change DMA callbacks once the channel is RUNNING. on_sent counts TX
+     * EOF events, on_send_q_ovf counts dropped send-queue entries; both feed
+     * audio_health_check(). */
+    i2s_event_callbacks_t cbs = {
+        .on_sent = audio_tx_sent_cb,
+        .on_send_q_ovf = audio_tx_q_ovf_cb,
+    };
+    rc = i2s_channel_register_event_callback(s_i2s_chan, &cbs, NULL);
+    if (rc == ESP_OK) {
+        s_tx_cb_ok = true;
+    } else {
+        s_tx_cb_ok = false;
+        ESP_LOGE(TAG, "[AUDIO] TX event callback registration failed: %s",
+                 esp_err_to_name(rc));
+    }
+    s_i2s_disabled = true;   /* created + configured, not yet enabled (READY) */
     return ESP_OK;
+}
+
+/* Preload the entire TX descriptor ring with zeros, then enable the channel.
+ * Runs while the channel is READY: i2s_channel_preload_data() fills the
+ * descriptors immediately (no waiting for DMA back-pressure) and returns the
+ * byte count actually loaded, which is verified against the real ring size
+ * (s_i2s_ring_bytes, read back from the driver). A partially primed ring would start the DAC on stale
+ * data or an inconsistent frame position — the MAX98357 has no way to tell us
+ * — so an incomplete preload is a hard failure, never "good enough". */
+static bool audio_enable_preloaded(void)
+{
+    if (s_i2s_chan == NULL) {
+        return false;
+    }
+    const size_t chunk = sizeof(s_seam_silence);
+    const size_t ring_bytes = s_i2s_ring_bytes;
+    size_t loaded_total = 0;
+    const int max_iter = (int)(ring_bytes / chunk) + I2S_DMA_DESC_NUM + 2;
+    for (int i = 0; i < max_iter; ++i) {
+        size_t loaded = 0;
+        esp_err_t rc = i2s_channel_preload_data(s_i2s_chan, s_seam_silence,
+                                                chunk, &loaded);
+        if (rc != ESP_OK) {
+            ESP_LOGE(TAG, "[AUDIO] i2s preload failed: %s",
+                     esp_err_to_name(rc));
+            return false;
+        }
+        loaded_total += loaded;
+        if (loaded == 0 || loaded_total >= ring_bytes) {
+            break;
+        }
+    }
+    if (loaded_total != ring_bytes) {
+        ESP_LOGE(TAG, "[AUDIO] i2s preload incomplete: %u/%u B",
+                 (unsigned)loaded_total, (unsigned)ring_bytes);
+        return false;
+    }
+    esp_err_t rc = i2s_channel_enable(s_i2s_chan);   /* resets TX + GDMA + FIFO */
+    if (rc != ESP_OK) {
+        ESP_LOGE(TAG, "[AUDIO] i2s_channel_enable failed: %s",
+                 esp_err_to_name(rc));
+        return false;
+    }
+    /* RTX clock frequencies are only final once the channel is running. */
+    i2s_chan_info_t post;
+    memset(&post, 0, sizeof(post));
+    if (i2s_channel_get_info(s_i2s_chan, &post) == ESP_OK) {
+        s_i2s_bclk_hz = post.bclk_hz;
+        s_i2s_sclk_hz = post.sclk_hz;
+    }
+    s_i2s_disabled = false;
+    audio_health_reset();
+    return true;
 }
 
 static void audio_close_channel(void)
@@ -1555,63 +1954,136 @@ static void audio_close_channel(void)
     }
     /* disable() forces any in-progress write to exit, stops BCLK/WS and clears
      * curr_ptr/rw_pos; del() releases the DMA descriptor ring and queues. */
-    i2s_channel_disable(s_i2s_chan);
+    if (!s_i2s_disabled) {
+        i2s_channel_disable(s_i2s_chan);
+    }
     i2s_del_channel(s_i2s_chan);
     s_i2s_chan = NULL;
+    s_i2s_disabled = true;
+    s_tx_cb_ok = false;
 }
 
-/* Rebuild the I2S TX channel after a run of DMA write timeouts. A wedged or
- * bit-shifted out-link emits continuous "滋滋滋" static and survives stop/play
- * because MAX98357 has no software mute pin; the only in-firmware cure is a
- * full teardown + re-init (i2s_channel_enable() resets I2S TX + GDMA + FIFO),
- * preceded by zero frames so the Class-D amp never sees a DC jump. Runs only
- * inside i2s_writer_task, the sole owner of the channel. */
+/* L3: give up on the link. No automatic restart — a device that rebooted
+ * itself here looped forever (fault -> rebuild -> fault -> restart) and threw
+ * away the user's screen/reader position. Instead: stop the clocks once, leave
+ * the link dead, log loudly and let the app show a "restart required" hint.
+ * hw_audio_link_degraded() exposes this to the UI and the console `stats`. */
+static void audio_enter_degraded(const char *why)
+{
+    s_audio_degraded = true;
+    s_link_dirty = false;
+    s_link_fail_streak = 0;
+    s_link_rebuilding = false;
+    audio_close_channel();      /* final controlled stop; the amp is stuck */
+    audio_drop_ring_items();
+    ESP_DRAM_LOGE(TAG,
+                  "[AUDIO] I2S link degraded (%s): audio disabled until a manual "
+                  "restart (rebuilds=%u, rebuilds_in_window=%u)",
+                  why, (unsigned)s_link_rebuilds,
+                  (unsigned)s_rebuild_win_count);
+}
+
+/* L2: rebuild the I2S TX channel after any link fault (write-timeout streak,
+ * short/misaligned write, stalled TX EOF). A wedged or bit-shifted out-link
+ * emits continuous "滋滋滋" static and survives stop+play because the
+ * MAX98357 has no software mute pin or register reset; the only in-firmware
+ * cure is a full teardown, a real clock-loss gap, re-init and a full zero
+ * preload. Runs only inside i2s_writer_task, the sole owner of the channel.
+ *
+ * Guard rails: rebuilds are rate limited to one per AUDIO_REBUILD_MIN_GAP_MS
+ * and at most AUDIO_REBUILD_WIN_MAX per 60 s window; past that (or when both
+ * rebuild attempts fail) the link is degraded (L3) instead of restarting the
+ * SoC. */
 static void audio_recover_link(void)
 {
-    if (++s_recover_attempts >= 3) {
-        ESP_DRAM_LOGE(TAG, "[AUDIO] I2S link failed after %u rebuilds; restarting",
-                      (unsigned)s_recover_attempts);
-        esp_restart();
-    }
-    ESP_DRAM_LOGE(TAG, "[AUDIO] I2S link stalled %u writes, rebuilding channel",
-                  (unsigned)s_link_fail_streak);
-    /* Drop stale PCM (may be misaligned / belong to the corrupted epoch). */
-    if (s_pcm_rb != NULL) {
-        uint8_t *it; size_t len;
-        while ((it = (uint8_t *)xRingbufferReceive(s_pcm_rb, &len, 0)) != NULL) {
-            vRingbufferReturnItem(s_pcm_rb, it);
+    int64_t now = esp_timer_get_time();
+    /* Rate limit: never rebuild twice inside AUDIO_REBUILD_MIN_GAP_MS. The
+     * writer is prio 8, so sleep in slices (yield, keep the beat alive). */
+    if (s_last_rebuild_us != 0 &&
+        now - s_last_rebuild_us < (int64_t)AUDIO_REBUILD_MIN_GAP_MS * 1000) {
+        int64_t left_us = (int64_t)AUDIO_REBUILD_MIN_GAP_MS * 1000 -
+                          (now - s_last_rebuild_us);
+        ESP_LOGW(TAG, "[AUDIO] rebuild rate-limited for %lld ms",
+                 (long long)(left_us / 1000));
+        while (left_us > 0) {
+            s_writer_beat++;
+            int32_t step = (left_us > 50000) ? 50 : (int32_t)(left_us / 1000);
+            if (step < 10) {
+                step = 10;
+            }
+            vTaskDelay(pdMS_TO_TICKS(step));
+            left_us -= (int64_t)step * 1000;
+            if (s_audio_degraded) {
+                return;
+            }
         }
+        now = esp_timer_get_time();
     }
-    taskENTER_CRITICAL(&s_ring_lock);
-    s_ring_bytes = 0;
-    taskEXIT_CRITICAL(&s_ring_lock);
+    if (now - s_rebuild_win_t0_us > AUDIO_REBUILD_WIN_US) {
+        s_rebuild_win_t0_us = now;
+        s_rebuild_win_count = 0;
+    }
+    s_rebuild_win_count++;
+    s_last_rebuild_us = now;
 
-    audio_close_channel();
-    esp_err_t rc = audio_open_channel();
-    if (rc != ESP_OK) {
-        /* No usable audio path left: reset cleanly so the next boot prints
-         * [BOOT] reset reason: software instead of hanging in static. */
-        ESP_DRAM_LOGE(TAG, "[AUDIO] I2S rebuild failed (%s); restarting",
-                      esp_err_to_name(rc));
-        esp_restart();
+    ESP_DRAM_LOGE(TAG,
+                  "[AUDIO] I2S link fault (dirty=%d streak=%u short=%u "
+                  "ovf=%u eof_stall=%u, rebuild %u/%u in window); rebuilding",
+                  (int)s_link_dirty, (unsigned)s_link_fail_streak,
+                  (unsigned)s_i2s_short_writes, (unsigned)s_q_ovf_events,
+                  (unsigned)s_eof_stalls,
+                  (unsigned)s_rebuild_win_count,
+                  (unsigned)AUDIO_REBUILD_WIN_MAX);
+    if (s_rebuild_win_count > AUDIO_REBUILD_WIN_MAX) {
+        audio_enter_degraded("too many rebuilds in 60 s");
+        return;
     }
-    /* Preload the freshly reset out-link with digital silence so BCLK/LRCK
-     * are in a known Philips-I2S frame alignment before real PCM resumes. */
-    for (int i = 0; i < 16; ++i) {
-        if (!i2s_write_bounded(s_seam_silence, sizeof(s_seam_silence))) {
-            break;
+
+    s_link_rebuilding = true;   /* hw_audio_write_pcm() fast-returns STALLED */
+    s_link_rebuilds++;
+    /* Drop stale PCM (may be misaligned / belong to the corrupted epoch). */
+    audio_drop_ring_items();
+
+    bool rebuilt = false;
+    for (int attempt = 0; attempt < 2 && !rebuilt; ++attempt) {
+        audio_close_channel();
+        /* Keep BCLK/LRCLK stopped for AUDIO_REBUILD_GAP_MS. The MAX98357 has
+         * no registers and no reset pin: a real clock-loss window is what
+         * returns it to standby and clears its internal frame state machine;
+         * 30 ms was too close to the edge, 100 ms is unambiguous. */
+        vTaskDelay(pdMS_TO_TICKS(AUDIO_REBUILD_GAP_MS));
+        if (audio_open_channel() == ESP_OK && audio_enable_preloaded()) {
+            rebuilt = true;
+        } else {
+            ESP_DRAM_LOGE(TAG, "[AUDIO] I2S rebuild attempt %d failed",
+                          attempt + 1);
         }
     }
-    taskENTER_CRITICAL(&s_ring_lock);
+    if (!rebuilt) {
+        audio_enter_degraded("rebuild failed");
+        return;
+    }
+    /* Second drain: catches a PCM write that raced the rebuilding flag. */
+    audio_drop_ring_items();
     s_wr_stalls = 0;
     s_link_fail_streak = 0;
-    taskEXIT_CRITICAL(&s_ring_lock);
-    ESP_DRAM_LOGE(TAG, "[AUDIO] I2S link rebuilt (silence preloaded)");
+    s_link_dirty = false;
+    s_eof_grace = 0;
+    s_pause_rearmed = false;   /* next idle must arm its own silence re-arm */
+    s_link_rebuilding = false;
+    ESP_DRAM_LOGE(TAG,
+                  "[AUDIO] I2S link rebuilt (%u B silence preloaded, rebuilds=%u)",
+                  (unsigned)s_i2s_ring_bytes, (unsigned)s_link_rebuilds);
 }
 
 static esp_err_t audio_create_channel(void)
 {
     if (audio_open_channel() != ESP_OK) {
+        return ESP_FAIL;
+    }
+    if (!audio_enable_preloaded()) {
+        ESP_LOGE(TAG, "[AUDIO] initial I2S preload/enable failed");
+        audio_close_channel();
         return ESP_FAIL;
     }
     s_pcm_rb = xRingbufferCreate(PCM_RING_BYTES, RINGBUF_TYPE_BYTEBUF);
@@ -2357,6 +2829,12 @@ audio_write_result_t hw_audio_write_pcm(int16_t *stereo_frames, size_t frames)
     if (s_i2s_chan == NULL || s_pcm_rb == NULL) {
         return AUDIO_WRITE_STALLED;
     }
+    /* Link rebuild in progress: return fast so the decode task does not feed
+     * PCM into a ring the writer is about to drain (the rebuilt epoch must
+     * start clean). The frame is retried by the caller on the next pass. */
+    if (s_link_rebuilding) {
+        return AUDIO_WRITE_STALLED;
+    }
     /* Push the DSP-produced PCM into the ring in sub-ring chunks. A single
      * decoded (and resampled) frame can be LARGER than the whole PCM ring:
      * the worst case (8 kHz mono -> upmix + resample to 44.1 kHz) reaches
@@ -2372,6 +2850,12 @@ audio_write_result_t hw_audio_write_pcm(int16_t *stereo_frames, size_t frames)
     size_t off = 0;
     audio_write_result_t res = AUDIO_WRITE_OK;
     while (off < bytes) {
+        if (s_link_rebuilding) {
+            /* Rebuild started mid-frame: stop pushing so the reset ring stays
+             * empty; the player retries the frame. */
+            res = AUDIO_WRITE_STALLED;
+            break;
+        }
         size_t chunk = bytes - off;
         if (chunk > 1024) {
             chunk = 1024;   /* well under the 16 KB ring; small DMA writes */

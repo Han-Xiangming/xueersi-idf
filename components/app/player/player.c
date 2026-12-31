@@ -2609,7 +2609,14 @@ bool player_watchdog_started(void)
 
 bool player_flash_write_allowed(void)
 {
-    return s_state != PLAYER_PLAYING;
+    /* A flash write disables the cache and stalls both cores, so it must never
+     * land while PCM is streaming to the DMA (PLAYING on either route). PAUSED
+     * and IDLE are safe: the speaker writer has dropped queued PCM and the
+     * descriptor ring holds only zeros (auto_clear + silence re-arm), so a
+     * stalled ISR cannot replay stale audio. hw_audio_is_playing() covers the
+     * short window where the state has already flipped but the writer still
+     * owns the bus. */
+    return s_state != PLAYER_PLAYING && !hw_audio_is_playing();
 }
 
 void player_watch_lvgl_checkin(void)

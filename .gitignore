@@ -13,6 +13,9 @@
 *.bak
 *.tmp
 
+# Research reports / plans (local working notes, not part of firmware)
+/research/
+
 # Log files
 *.log
 

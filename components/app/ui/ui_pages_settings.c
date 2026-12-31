@@ -347,12 +347,11 @@ static void settings_commit_pending(void)
      * ui_settings_flush() commits on the first non-playing tick. This gate
      * also covers ui_settings_flush_force(), which used to bypass the
      * playback gate for standby / power-down paths. */
-    /* PAUSED releases the I2S bus (hw_audio_set_player_active(false) in
-     * player_pause), so a flash write there is safe — allow it. Only PLAYING
-     * holds the gate: that is when the decode task streams through PSRAM and
-     * a cache-off write can wedge the bus. Without this, settings changed
-     * during a long playback session were never persisted until full stop. */
-    if (player_state() == PLAYER_PLAYING) {
+    /* PAUSED is safe: the player is inactive, queued PCM is dropped and the
+     * still-running DMA ring holds only zeros, so a cache-off stall cannot
+     * replay stale audio. Only PLAYING holds the gate (single source of truth:
+     * player_flash_write_allowed(), same rule as ebook/BT persistence). */
+    if (!player_flash_write_allowed()) {
         return;
     }
     /* Clear ONLY the bits whose write succeeded. A failed NVS write keeps its

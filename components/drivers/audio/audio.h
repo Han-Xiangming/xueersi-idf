@@ -6,10 +6,11 @@
  * own master clock from BCLK, so no MCLK is wired.
  *
  * The I2S clock is FIXED for the whole session; decoded PCM is resampled to it
- * before the DSP. The i2s_std channel is enabled ONCE at init and the DMA writer
- * task only pause/resumes it (route switch to Bluetooth, end-of-playback park) —
- * never a runtime disable/re-enable of the out-link, so the ESP32 DMA wedge
- * cannot recur. A small ring buffer sits between the DSP and the writer task.
+ * before the DSP. The channel is enabled once at init and left RUNNING while
+ * playing or idle; park / Bluetooth route really disables it (BCLK and LRCLK
+ * stop, MAX98357 enters clock-loss standby) and the next start preloads a
+ * full ring of zeros before re-enabling. A small ring buffer sits between the
+ * DSP and the writer task.
  */
 #pragma once
 
@@ -135,30 +136,26 @@ void hw_audio_set_sample_rate(uint32_t sample_rate_hz);
  * Safe to call from any task, including while a write is in flight. */
 void hw_audio_set_player_active(bool active);
 
-/* Pause the DMA writer task (channel disabled, BCLK stops, MAX98357 powers
- * down). Call ONLY when playback is finished for good — i.e. when the decode
- * loop exits — never on pause or between tracks. The writer is resumed by the
- * next hw_audio_set_player_active(true). */
+/* Park the DMA writer task: drop queued PCM and overwrite the descriptor ring
+ * with silence, but keep BCLK/LRCLK running (never stops the clock — that only
+ * happens in the controlled link rebuild). Call ONLY when playback is finished
+ * for good — i.e. when the decode loop exits — never on pause or between
+ * tracks. The writer is resumed by the next hw_audio_set_player_active(true). */
 void hw_audio_park(void);
 
 /* Drop what the previous pass left queued in the output pipeline and reset the
  * underrun bookkeeping, so the next PCM write starts a clean pass. Used at
  * repeat-one seams before the inter-pass pause.
  *  - Bluetooth: really flushes the stale PCM ring tail.
- *  - Speaker (I2S): asks the DMA writer task to drain the PCM ring and
- *    disable/re-enable the i2s_std channel, so the descriptor queue is reset
- *    and the next write starts from an empty DMA (auto_clear alone does NOT
- *    reset the queue, which is why a bare no-op here let the queue desync and
- *    wedge on repeat).
- * Call from the task that owns PCM writes. */
+ *  - Speaker (I2S): asks the DMA writer task to drop the PCM ring and overwrite
+ *    the whole descriptor ring with silence while the channel keeps running
+ *    (no clock reset). Call from the task that owns PCM writes. */
 void hw_audio_pipeline_flush(void);
 
-/* Hard track switch: like hw_audio_pipeline_flush() but the writer ALSO
+/* Hard track switch: like hw_audio_pipeline_flush() but the writer ALWAYS
  * overwrites the entire DMA descriptor ring with silence, so any previous
  * track's PCM still sitting in descriptors ahead of the DMA pointer is
- * discarded (disable/enable alone does not clear them). Use this on a real
- * track switch (stop->next, manual next/prev) where residual audio must not
- * bleed into the next song. Synchronous: blocks until the writer is done. */
+ * discarded. Synchronous: blocks until the writer is done. */
 void hw_audio_pipeline_switch(void);
 
 /* Result of a PCM write, so the caller can distinguish "streamed" from
@@ -183,16 +180,37 @@ audio_write_result_t hw_audio_write_pcm(int16_t *stereo_frames, size_t frames);
  * must NOT start playback before this returns true. */
 bool hw_audio_is_ready(void);
 
+/* True after L3 degrade: the I2S link was abandoned after repeated failed
+ * rebuilds and audio is disabled until a manual restart (never auto-restarts).
+ * The app shows a hint; the console `stats` reports degraded=1. */
+bool hw_audio_link_degraded(void);
+
 /* Monotonic loop counter bumped by the I2S DMA writer task. Used by the
  * system watchdog to detect a wedged writer (e.g. cache-off PSRAM stall or
  * an unrecoverable I2S DMA hang) that mp3_watch would otherwise mask. */
 uint32_t hw_audio_writer_beat(void);
 
 /* Diagnostic counters for the serial console `stats` command. Any pointer
- * may be NULL. */
+ * may be NULL.
+ *  underruns      real ring-empty underruns while playing
+ *  slow_writes    writes longer than 30 ms (one DMA descriptor is ~23 ms)
+ *  write_fails    i2s_channel_write() errors (timeouts / invalid state)
+ *  early_warnings 2 s stress window fired (silence primed early)
+ *  recoveries     cumulative full channel rebuilds
+ *  short_writes   short (w < len) or misaligned i2s writes
+ *  tx_eof         TX EOF events seen by the on_sent ISR callback
+ *  send_q_ovf     on_send_q_ovf events (TX free-queue full at EOF = writer
+ *                 behind DMA / underrun; diagnostic only, never rebuilds)
+ *  bclk_hz        BCLK frequency reported by the I2S driver
+ *  sclk_hz        I2S source clock frequency reported by the driver
+ *  ring_bytes     actual TX DMA ring size in bytes (desc x clamped buffer)
+ *  degraded       1 after L3: link abandoned, audio disabled until manual restart */
 void hw_audio_link_stats(uint32_t *underruns, uint32_t *slow_writes,
                          uint32_t *write_fails, uint32_t *early_warnings,
-                         uint32_t *recoveries);
+                         uint32_t *recoveries, uint32_t *short_writes,
+                         uint32_t *tx_eof, uint32_t *send_q_ovf,
+                         uint32_t *bclk_hz, uint32_t *sclk_hz,
+                         uint32_t *ring_bytes, uint32_t *degraded);
 
 /* True while the MP3 player owns the I2S bus AND the channel is actually
  * clocking data to the DAC (i.e. sound is being emitted). Safe for other

@@ -54,6 +54,8 @@ static QueueHandle_t s_avrc_nav_q;
 /* Low-battery callback fires on the battery timer task; defer the actual
  * stop/flash-commit work to the LVGL task, which owns UI and settings. */
 static volatile bool s_battery_low_pending;
+/* One-shot "audio needs a restart" toast after the I2S link degrades (L3). */
+static bool s_audio_degraded_toasted;
 
 /* --- Non-blocking console log sink + diagnostic commands ----------------
  * music_nano/console.c pattern: the vprintf hook only formats a line and
@@ -297,6 +299,14 @@ static void lvgl_task(void *arg)
             xiaomiao_handle_battery_low();
         }
 
+        /* L3 audio degrade: the driver abandoned the I2S link instead of
+         * restarting the SoC. Tell the user once that audio needs a restart
+         * (everything else keeps working). */
+        if (!s_audio_degraded_toasted && hw_audio_link_degraded()) {
+            s_audio_degraded_toasted = true;
+            ui_show_toast("音频异常，请重启");
+        }
+
         /* Drain AVRCP media-key navigation on the UI task (see queue above).
          * Idle presses are ignored, matching the player-page key handler. */
         int8_t nav;
@@ -362,7 +372,11 @@ static void xm_console_handle_cmd(const char *cmd)
     }
     else if (strcmp(cmd, "stats") == 0) {
         uint32_t und = 0, slow = 0, fails = 0, warns = 0, rec = 0;
-        hw_audio_link_stats(&und, &slow, &fails, &warns, &rec);
+        uint32_t shortw = 0, eof = 0, qovf = 0;
+        uint32_t i2sbclk = 0, i2ssclk = 0, i2sring = 0, i2sdegraded = 0;
+        hw_audio_link_stats(&und, &slow, &fails, &warns, &rec,
+                            &shortw, &eof, &qovf,
+                            &i2sbclk, &i2ssclk, &i2sring, &i2sdegraded);
         ESP_LOGI(TAG,
                  "[STATS] uptime=%llu s reset=%d heap=%u B min_free=%u B "
                  "dram_free=%u B psram_free=%u B tasks=%u",
@@ -378,12 +392,17 @@ static void xm_console_handle_cmd(const char *cmd)
         ESP_LOGI(TAG,
                  "[STATS] bat=%.2f V %u%% player=%d sd_ready=%d "
                  "beats(lvgl=%u i2s_wr=%u) "
-                 "audio(underruns=%u slow=%u fails=%u early=%u rebuilds=%u)",
+                 "audio(underruns=%u slow=%u short=%u fails=%u early=%u "
+                 "rebuilds=%u tx_eof=%u q_ovf=%u) "
+                 "i2s(ring=%u B bclk=%u sclk=%u degraded=%u)",
                  hw_battery_voltage(), (unsigned)hw_battery_percent(),
                  (int)player_state(), (int)hw_sd_is_ready(),
                  (unsigned)lvgl_beat, (unsigned)writer_beat,
-                 (unsigned)und, (unsigned)slow, (unsigned)fails,
-                 (unsigned)warns, (unsigned)rec);
+                 (unsigned)und, (unsigned)slow, (unsigned)shortw,
+                 (unsigned)fails, (unsigned)warns, (unsigned)rec,
+                 (unsigned)eof, (unsigned)qovf,
+                 (unsigned)i2sring, (unsigned)i2sbclk, (unsigned)i2ssclk,
+                 (unsigned)i2sdegraded);
     }
     else if (strcmp(cmd, "backtrace") == 0) {
         ESP_LOGW(TAG, "[CONSOLE] backtrace of all tasks");

@@ -104,7 +104,7 @@ void ui_refresh_bt(void)
         /* Commit a switch change made during playback now that the PSRAM bus
          * is idle. Runs every UI tick, so the write lands as soon as the
          * track ends or is stopped. */
-        if (s_bt_save_pending && player_state() != PLAYER_PLAYING) {
+        if (s_bt_save_pending && player_flash_write_allowed()) {
             s_bt_save_pending = false;
             ui_bt_save_master();
         }
@@ -266,7 +266,7 @@ static void ui_bt_toggle_master(void)
         set_action(UI_STR_BT_POWER_OFF);
         s_bt_sel = 0;   /* keep the highlight on the switch row */
     }
-    if (player_state() == PLAYER_PLAYING) {
+    if (!player_flash_write_allowed()) {
         s_bt_save_pending = true;   /* ui_refresh_bt() commits once idle */
     } else {
         ui_bt_save_master();
