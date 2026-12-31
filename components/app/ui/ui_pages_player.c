@@ -1243,7 +1243,7 @@ void ui_player_lr(int dir)
         }
         else {
             /* Idle: just move the cursor, like up/down does. */
-            s_mp3_sel = (s_mp3_sel + dir + count) % count;
+            s_mp3_sel = ui_list_step(s_mp3_sel, -dir, count);
             set_action("选择");
         }
         ui_refresh();

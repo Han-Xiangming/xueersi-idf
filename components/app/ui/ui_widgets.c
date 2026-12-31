@@ -137,19 +137,18 @@ int ui_list_step(int sel, int step, int count)
     if (count <= 1) {
         return 0;
     }
-    int lim = count / 2;
-    if (lim < 1) {
-        lim = 1;
+    if (step > count - 1) {
+        step = count - 1;
     }
-    if (step > lim) {
-        step = lim;
+    else if (step < -(count - 1)) {
+        step = -(count - 1);
     }
-    else if (step < -lim) {
-        step = -lim;
-    }
-    int next = (sel - step) % count;
+    int next = sel - step;
     if (next < 0) {
-        next += count;
+        next = 0;
+    }
+    if (next > count - 1) {
+        next = count - 1;
     }
     return next;
 }

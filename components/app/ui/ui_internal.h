@@ -65,8 +65,10 @@ typedef enum {
 /* Rest period after the selected name changes before the marquee starts.
  * Fast key repeat changes the selection every 90 ms, so holding the key never
  * starts the scroll; once the selection settles, the name stays readable at
- * its head for this long before it begins to move. */
-#define MQ_START_HOLD_MS    350
+ * its head for this long before it begins to move. 1 s matches the common
+ * marquee start delay (Android/UI libraries: 1-1.5 s), long enough to read
+ * the visible head of the name before it moves. */
+#define MQ_START_HOLD_MS    1000
 #define LIST_LINE_W         (UI_SCREEN_W - 32)
 /* Player status row (y=196) geometry: the track-name marquee on the left,
  * the elapsed/duration readout right-aligned on the right.
