@@ -806,9 +806,10 @@ static void hw_audio_on_bt_conn_state(bool connected);
 
 /* Apply a route change: switch the active volume slot to the new route and
  * reset the DSP filter history so the next stream starts clean. Switching
- * away from the speaker parks the channel (BCLK stops) so the MAX98357
- * powers down while Bluetooth owns the output. The resampler / BT input rate
- * are NOT touched here: hw_audio_write_pcm() syncs the ACTIVE output from
+ * away from the speaker puts the writer into its idle branch (silence
+ * overwrite + block) while keeping BCLK/LRCLK running (the channel is never
+ * disabled; see the no-clock-stop policy above). The resampler / BT input
+ * rate are NOT touched here: hw_audio_write_pcm() syncs the ACTIVE output from
  * s_dec_rate, so neither output can be left configured for the other route. */
 static void audio_apply_route(audio_route_t route)
 {
@@ -816,8 +817,8 @@ static void audio_apply_route(audio_route_t route)
         return;
     }
     s_route = route;
-    /* 路由到 BT: writer 在下一轮自动 pause(BCLK 停,MAX98357 休眠)。
-       切回扬声器时 writer 自动 resume;唤醒 writer 让变动即时生效。 */
+    /* 路由到 BT: writer 进入空闲分支(全环静音覆盖后阻塞,时钟不停)。
+       切回扬声器时 writer 自动恢复取 PCM;唤醒 writer 让变动即时生效。 */
     if (s_i2s_task != NULL) {
         xTaskNotifyGive(s_i2s_task);
     }
@@ -1441,6 +1442,7 @@ static void i2s_seam_rearm(void)
     size_t overwritten = 0;
     const size_t ring_bytes = s_i2s_ring_bytes;
     while (overwritten < ring_bytes) {
+        s_writer_beat++;   /* ~280 ms burst: keep the writer heartbeat moving */
         if (i2s_write_bounded(s_seam_silence, sizeof(s_seam_silence))
                 != I2S_WR_OK) {
             break;   /* stalled link: cannot guarantee a clean seam */
@@ -1639,8 +1641,18 @@ static void i2s_writer_task(void *arg)
                 s_diag_arm = false;
             }
         }
-        bool paused = (s_route == AUDIO_ROUTE_BT) || s_parked;
-        if (paused) {
+        /* Idle = Bluetooth route, parked (stop/park), or the player has
+         * released the bus (boot / PAUSED). In all three the writer must NOT
+         * keep polling the PCM ring every 20 ms and writing a 1 KB silence
+         * chunk per tick: 50 KB/s against a 176.4 KB/s DMA consumption keeps
+         * on_send_q_ovf firing -> a "TX starved" warning every second, for
+         * nothing. Drop queued PCM, arm silence once where needed, then block
+         * on the task notification until resume / flush / active(true). The
+         * DMA keeps clocking zeros on its own (auto_clear; channel never
+         * disabled). */
+        const bool idle = (s_route == AUDIO_ROUTE_BT) || s_parked ||
+                          !s_player_active;
+        if (idle) {
             /* Stop/park MUTES at once: drop the queued previous-track PCM
              * instead of playing its tail out, then the silence fill below
              * overwrites the DMA descriptors. A stop therefore leaves no
@@ -1677,8 +1689,9 @@ static void i2s_writer_task(void *arg)
              * this branch into a hot `continue`: the writer never blocked, kept
              * core 1 busy at prio 8, starved IDLE1 and aborted on the 5 s task
              * WDT every time an A2DP link came up. */
-            bool still_paused = (s_route == AUDIO_ROUTE_BT) || s_parked;
-            if (s_flush_req || !still_paused) {
+            const bool still_idle = (s_route == AUDIO_ROUTE_BT) || s_parked ||
+                                    !s_player_active;
+            if (s_flush_req || !still_idle) {
                 /* Resume/flush arrived during the drain: skip the re-arm and
                  * the blocking wait. The flush path owns the seam now, or
                  * playback is active and the normal loop must pull the ring. */
@@ -1693,7 +1706,14 @@ static void i2s_writer_task(void *arg)
              * true digital silence and auto_clear keeps it silent while the
              * writer blocks below. */
             if (!s_pause_rearmed) {
-                if (!s_i2s_disabled) {
+                /* A plain pause / boot idle needs NO seam re-arm: the writer
+                 * stops writing and auto_clear zeroes every descriptor as it
+                 * retires, so everything the DMA can still replay is already
+                 * silence. Skipping it avoids a ~280 ms prio-8 burst on every
+                 * pause. Park and the BT route keep the full zero overwrite. */
+                const bool silence_ring =
+                    s_parked || (s_route == AUDIO_ROUTE_BT);
+                if (silence_ring && !s_i2s_disabled) {
                     i2s_seam_rearm();
                     if (s_link_dirty) {
                         /* Re-arm could not cover the ring: rebuild first. */
@@ -1702,9 +1722,9 @@ static void i2s_writer_task(void *arg)
                 }
                 s_pause_rearmed = true;
                 ESP_LOGI(TAG,
-                         "[AUDIO] I2S idle: %u B silence, clock kept running "
-                         "(BCLK/LRCLK never stopped)",
-                         (unsigned)s_i2s_ring_bytes);
+                         "[AUDIO] I2S idle%s: clock kept running "
+                         "(BCLK/LRCLK never stopped, auto_clear zeros)",
+                         silence_ring ? " (ring silenced)" : " (paused)");
             }
             ulTaskNotifyTake(pdTRUE, portMAX_DELAY);  /* wait for resume / flush */
             continue;
@@ -1911,6 +1931,7 @@ static bool audio_enable_preloaded(void)
     size_t loaded_total = 0;
     const int max_iter = (int)(ring_bytes / chunk) + I2S_DMA_DESC_NUM + 2;
     for (int i = 0; i < max_iter; ++i) {
+        s_writer_beat++;   /* preload loop keeps the writer heartbeat moving */
         size_t loaded = 0;
         esp_err_t rc = i2s_channel_preload_data(s_i2s_chan, s_seam_silence,
                                                 chunk, &loaded);
@@ -2050,8 +2071,14 @@ static void audio_recover_link(void)
         /* Keep BCLK/LRCLK stopped for AUDIO_REBUILD_GAP_MS. The MAX98357 has
          * no registers and no reset pin: a real clock-loss window is what
          * returns it to standby and clears its internal frame state machine;
-         * 30 ms was too close to the edge, 100 ms is unambiguous. */
-        vTaskDelay(pdMS_TO_TICKS(AUDIO_REBUILD_GAP_MS));
+         * 30 ms was too close to the edge, 100 ms is unambiguous. Sleep in
+         * 20 ms slices so the writer heartbeat keeps moving. */
+        _Static_assert(AUDIO_REBUILD_GAP_MS % 20 == 0,
+                       "rebuild gap must be a multiple of the 20 ms slice");
+        for (int d = 0; d < AUDIO_REBUILD_GAP_MS; d += 20) {
+            s_writer_beat++;
+            vTaskDelay(pdMS_TO_TICKS(20));
+        }
         if (audio_open_channel() == ESP_OK && audio_enable_preloaded()) {
             rebuilt = true;
         } else {
@@ -2451,6 +2478,12 @@ static uint32_t hw_audio_flush_begin(bool fadeout)
 static void hw_audio_flush_wait(uint32_t req_gen)
 {
     for (int waited = 0; waited < 1200; waited += 20) {
+        if (s_audio_degraded) {
+            /* L3: the writer is parked in its degraded loop and will never
+             * publish s_flush_done_gen — do not make every stop/switch pay the
+             * full 1200 ms wait for a confirmation that cannot arrive. */
+            return;
+        }
         uint32_t done;
         taskENTER_CRITICAL(&s_ring_lock);
         done = s_flush_done_gen;
@@ -2565,8 +2598,8 @@ static size_t resamp_process_mono(const int16_t *in, size_t in_n,
  *
  * Output routing (like a phone): while a Bluetooth sink is linked, audio goes
  * to the headphones ONLY — full band (no speaker high-pass, headphones can
- * reproduce bass) with master volume applied, and the I2S channel stays
- * parked so the amp is powered down. The A2DP data callback is the ONE and
+ * reproduce bass) with master volume applied, and the I2S writer stays idle
+ * (channel keeps clocking zeros; the speaker is silent). The A2DP data callback is the ONE and
  * only pacer of the decode task (via the blocking send into the BT ring).
  *
  * Without Bluetooth, the speaker path applies the protection high-pass, the
