@@ -106,6 +106,8 @@ static bt_avrc_sync_vol_cb_t s_sync_vol_cb;
 #define BT_TD_MAX_RECHECK      (60)         /* 3 s of polling for the link */
 #define BT_TD_RETRY_MS         (500)        /* re-arm delay while the link is stuck */
 #define BT_TD_SAFETY_MS        (4000)       /* deferred-teardown safety net */
+#define BT_TD_QUIET_PASSES     (3)          /* consecutive idle polls before disable:
+                                             * drains in-flight HCI commands */
 
 /* A2DP/SBC always streams at 44.1 kHz; other input rates are resampled. */
 #define BT_STREAM_RATE         44100
@@ -1206,16 +1208,23 @@ static void bluetooth_audio_teardown(void *param1, uint32_t param2)
         esp_a2d_source_disconnect(s_peer_bda);
     }
     /* Wait (bounded) for the link to drop AND any in-flight connect/pair
-     * attempt or inquiry to resolve (see bt_link_busy), so deinit never runs
-     * while Bluedroid still has an armed media watchdog alarm or is
-     * mid-connect. If the link is still stuck when the budget runs out the
-     * teardown re-arms itself instead of forcing its way through (see below).
+     * attempt or inquiry to resolve (see bt_link_busy). A single idle pass is
+     * NOT enough to call esp_bluedroid_disable(): the discovery-stop and
+     * disconnect events are posted while the commands that caused them
+     * (inquiry_cancel, ACL disconnect, write_scan_enable) are still being
+     * processed by the working thread, and disable() tears the hci layer
+     * down —freeing commands_pending_response_lock— so a command still in
+     * event_command_ready then asserts on the freed mutex (queue.c:1709).
+     * Require several consecutive idle polls as a drain window instead.
      * Re-check s_disabling afterwards so a concurrent bluetooth_audio_enable()
      * can cancel the teardown even mid-wait. */
     int waited = 0;
-    while (bt_link_busy() && waited < BT_TD_MAX_RECHECK && !s_reenable_pending) {
+    int quiet = 0;
+    while (waited < BT_TD_MAX_RECHECK && quiet < BT_TD_QUIET_PASSES
+           && !s_reenable_pending) {
         vTaskDelay(pdMS_TO_TICKS(BT_TD_RECHECK_MS));
         waited++;
+        quiet = bt_link_busy() ? 0 : quiet + 1;
     }
     if (!s_disabling || s_reenable_pending) {
         /* Re-enabled while we were waiting: keep the stack up and undo the
