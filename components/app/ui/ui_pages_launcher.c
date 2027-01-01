@@ -91,7 +91,7 @@ void ui_build_launcher(void)
 
     /* Title bar. */
     lv_obj_t *title = lv_label_create(mp);
-    lv_label_set_text(title, "小喵掌机");
+    lv_label_set_text(title, "明天会更好");
     lv_obj_set_pos(title, UI_TITLE_X, UI_TITLE_Y);
     lv_obj_set_style_text_font(title, UI_FONT, 0);
     lv_obj_set_style_text_color(title, ui_theme_color(UI_COLOR_TITLE), 0);
