@@ -84,15 +84,20 @@ static const char *TAG = "hw_audio";
 #define AUDIO_I2S_CLK_SRC_APLL 1
 #endif
 
-/* Track-switch fade-out: 20 ms cosine ramp over the previous track's PCM still
- * queued in the ring when a hard switch is requested. The seam still needs a
- * full 48 KB silence overwrite (see i2s_seam_rearm), so without a ramp the cut
- * to silence is a hard waveform jump = click. Industry practice is 10-50 ms
- * with a cosine (gentler than linear near the top) envelope; 20 ms / 64-step
- * Q15 table keeps it integer-only and cheap in the DMA writer task. */
-#define FADE_OUT_MS          20
+/* Track-switch / seek fade: cosine ramp over the PCM still queued in the ring
+ * when a hard seam is requested. The seam still needs a full 48 KB silence
+ * overwrite (see i2s_seam_rearm), so without a ramp the cut to silence is a
+ * hard waveform jump = click. Industry practice is 10-50 ms with a cosine
+ * (gentler than linear near the top) envelope; 64-step Q15 table keeps it
+ * integer-only and cheap in the DMA writer task. A track switch uses 20 ms;
+ * an in-track seek uses a longer 30 ms ramp both ways so the jump to the
+ * target is masked smoothly. */
+#define FADE_OUT_MS          20   /* track-switch fade */
+#define FADE_SEEK_MS         30   /* in-track seek fade */
 #define FADE_OUT_STEPS       64
-#define FADE_OUT_FRAMES      ((AUDIO_DEFAULT_RATE * FADE_OUT_MS) / 1000)
+#define FADE_FRAMES_MS(ms)   ((AUDIO_DEFAULT_RATE * (ms)) / 1000)
+#define FADE_OUT_FRAMES      FADE_FRAMES_MS(FADE_OUT_MS)
+#define FADE_SEEK_FRAMES     FADE_FRAMES_MS(FADE_SEEK_MS)
 static const int16_t s_fade_cos_q15[FADE_OUT_STEPS + 1] = {
     32767, 32757, 32728, 32678, 32609, 32521, 32412, 32285,
     32137, 31971, 31785, 31580, 31356, 31113, 30852, 30571,
@@ -105,15 +110,18 @@ static const int16_t s_fade_cos_q15[FADE_OUT_STEPS + 1] = {
         0
 };
 
-/* Set by hw_audio_pipeline_switch(): the writer fades the queued old-track PCM
- * to zero before dropping the rest and re-arming. */
+/* Set by the hard-switch paths (hw_audio_pipeline_switch / _seek): the writer
+ * fades the queued old PCM to zero before dropping the rest and re-arming. */
 static bool s_flush_fadeout;
+/* Fade length in frames for the fadeout flush above (under s_ring_lock). */
+static size_t s_flush_fade_frames;
 /* Fade-in after a fade-out flush (writer task only): once the old PCM has been
  * ramped to zero, the next real PCM handed to the DMA is ramped up over the
- * same 20 ms cosine. Without it the new stream starts at whatever sample value
- * the seek target happens to land on, i.e. a step from silence = click. */
+ * same cosine ramp length. Without it the new stream starts at whatever sample
+ * value the seek target happens to land on, i.e. a step from silence = click. */
 static bool   s_fadein_pending;
-static size_t s_fadein_pos;   /* frames already ramped, 0..FADE_OUT_FRAMES */
+static size_t s_fadein_pos;                /* frames already ramped */
+static size_t s_fadein_frames = FADE_OUT_FRAMES; /* ramp length of the pending fade-in */
 
 /* Time for the DMA to flush its in-flight descriptors (~48 KB at 44.1 kHz
  * stereo ≈ 280 ms) after the PCM ring has drained. The writer waits this out
@@ -1584,10 +1592,14 @@ static void i2s_writer_task(void *arg)
              * way to the DMA, so the cut into the mandatory silence gap is a
              * smooth ramp instead of a jump (anti-click, see FADE_OUT_MS).
              * Chunk to one DMA descriptor so i2s_write_bounded cannot time out;
-             * frames past the 20 ms window get gain 0 = digital silence. */
+             * frames past the fade window get gain 0 = digital silence. */
             if (s_flush_fadeout) {
+                size_t fade_len = s_flush_fade_frames;
+                if (fade_len == 0) {
+                    fade_len = FADE_OUT_FRAMES;
+                }
                 size_t fade_frames = 0;
-                while (fade_frames < FADE_OUT_FRAMES) {
+                while (fade_frames < fade_len) {
                     size_t f_len = 0;
                     uint8_t *f_it = (uint8_t *)xRingbufferReceiveUpTo(
                                         s_pcm_rb, &f_len, 0, PCM_WRITER_CHUNK_MAX);
@@ -1603,7 +1615,7 @@ static void i2s_writer_task(void *arg)
                     taskEXIT_CRITICAL(&s_ring_lock);
                     int16_t *p = (int16_t *)f_it;
                     size_t n = f_len / 2;   /* int16 samples = 2 bytes each */
-                    size_t keep = (FADE_OUT_FRAMES - fade_frames) * 2;
+                    size_t keep = (fade_len - fade_frames) * 2;
                     if (keep < n) {
                         n = keep;   /* rest of this item is dropped below */
                     }
@@ -1613,7 +1625,7 @@ static void i2s_writer_task(void *arg)
                     n &= ~(size_t)1U;
                     for (size_t k = 0; k < n; k++) {
                         size_t fr = fade_frames + k / 2;   /* L/R share a frame */
-                        int32_t g = s_fade_cos_q15[(fr * FADE_OUT_STEPS) / FADE_OUT_FRAMES];
+                        int32_t g = s_fade_cos_q15[(fr * FADE_OUT_STEPS) / fade_len];
                         p[k] = (int16_t)(((int32_t)p[k] * g) >> 15);
                     }
                     fade_frames += n / 2;
@@ -1622,8 +1634,9 @@ static void i2s_writer_task(void *arg)
                     }
                     vRingbufferReturnItem(s_pcm_rb, f_it);
                 }
-                ESP_LOGW(TAG, "[AUDIO] seam fade-out: %u frames ramped to zero",
-                         (unsigned)fade_frames);
+                ESP_LOGW(TAG, "[AUDIO] seam fade-out: %u/%u frames ramped to zero",
+                         (unsigned)fade_frames, (unsigned)fade_len);
+                s_fadein_frames = fade_len;
                 s_fadein_pending = true;
                 s_fadein_pos = 0;
             }
@@ -1826,15 +1839,15 @@ static void i2s_writer_task(void *arg)
                 }
                 if (s_fadein_pending) {
                     int16_t *wp = (int16_t *)item;
-                    size_t remain = (FADE_OUT_FRAMES - s_fadein_pos) * 2;
+                    size_t remain = (s_fadein_frames - s_fadein_pos) * 2;
                     size_t take = (dn < remain) ? dn : remain;
                     for (size_t k = 0; k < take; k++) {
                         size_t fr = s_fadein_pos + k / 2;   /* L/R share a frame */
-                        int32_t g = 32767 - s_fade_cos_q15[(fr * FADE_OUT_STEPS) / FADE_OUT_FRAMES];
+                        int32_t g = 32767 - s_fade_cos_q15[(fr * FADE_OUT_STEPS) / s_fadein_frames];
                         wp[k] = (int16_t)(((int32_t)wp[k] * g) >> 15);
                     }
                     s_fadein_pos += take / 2;
-                    if (s_fadein_pos >= FADE_OUT_FRAMES) {
+                    if (s_fadein_pos >= s_fadein_frames) {
                         s_fadein_pending = false;
                     }
                 }
@@ -2603,13 +2616,14 @@ void hw_audio_set_sample_rate(uint32_t sample_rate_hz)
 /* Request a synchronous flush and return the generation the caller must wait
  * for. Follows ESP-ADF's audio_element_wait_for_stop() pattern: the request is
  * not complete until the worker confirms it actually finished the abort work. */
-static uint32_t hw_audio_flush_begin(bool fadeout)
+static uint32_t hw_audio_flush_begin(bool fadeout, size_t fade_frames)
 {
     uint32_t gen;
     taskENTER_CRITICAL(&s_ring_lock);
     gen = ++s_flush_req_gen;
     s_flush_fill = true;
     s_flush_fadeout = fadeout;
+    s_flush_fade_frames = fadeout ? fade_frames : 0;
     s_flush_req = true;
     taskEXIT_CRITICAL(&s_ring_lock);
     xTaskNotifyGive(s_i2s_task);   /* wake the writer if it is parked */
@@ -2674,17 +2688,16 @@ void hw_audio_pipeline_flush(void)
     if (s_i2s_task == NULL) {
         return;   /* no writer to flush (init failed / not yet up) */
     }
-    hw_audio_flush_wait(hw_audio_flush_begin(false));  /* re-arm, no fade */
+    hw_audio_flush_wait(hw_audio_flush_begin(false, 0));  /* re-arm, no fade */
 }
 
-/* Hard track switch: like hw_audio_pipeline_flush() but the writer also
- * fades the queued PCM to zero (20 ms cosine) before dropping the rest and
- * re-arming the DMA ring with silence, and ramps the next real PCM back in
- * over the same 20 ms (s_fadein_pending). Use this on a real switch
- * (stop->next, manual next/prev) and on an in-track seek: both cut a waveform
- * mid-sample and a hard cut to silence is an audible click (the 5 kHz
- * speaker-ringing click captured on device). Synchronous. */
-void hw_audio_pipeline_switch(void)
+/* Hard seam: like hw_audio_pipeline_flush() but the writer also fades the
+ * queued PCM to zero (cosine ramp of `fade_frames`) before dropping the rest
+ * and re-arming the DMA ring with silence, and ramps the next real PCM back in
+ * over the same ramp (s_fadein_pending). Both cuts are waveform jumps without
+ * it — the hard cut to silence is an audible click (the 5 kHz speaker-ringing
+ * click captured on device). Synchronous. */
+static void pipeline_hard_seam(size_t fade_frames)
 {
     if (s_route == AUDIO_ROUTE_BT) {
         bluetooth_audio_flush_pcm_ring();
@@ -2693,12 +2706,25 @@ void hw_audio_pipeline_switch(void)
     if (s_i2s_task == NULL) {
         return;   /* no writer to flush (init failed / not yet up) */
     }
-    /* Fade (~20 ms) + full-ring silence fill (~280 ms, no clock stop: the
-     * channel stays running and auto_clear loops the silence) must all finish
-     * (confirmed by generation) before the caller writes the new PCM,
-     * otherwise it lands in the ring mid-flush and is dropped. The bounded,
-     * WDT-fed wait also covers a parked writer. */
-    hw_audio_flush_wait(hw_audio_flush_begin(true));  /* fade old PCM to zero */
+    /* Fade + full-ring silence fill (~280 ms, no clock stop: the channel stays
+     * running and auto_clear loops the silence) must all finish (confirmed by
+     * generation) before the caller writes the new PCM, otherwise it lands in
+     * the ring mid-flush and is dropped. The bounded, WDT-fed wait also covers
+     * a parked writer. */
+    hw_audio_flush_wait(hw_audio_flush_begin(true, fade_frames));
+}
+
+/* Track switch (stop->next, manual next/prev): 20 ms cosine fade both ways. */
+void hw_audio_pipeline_switch(void)
+{
+    pipeline_hard_seam(FADE_OUT_FRAMES);
+}
+
+/* In-track seek: same hard seam with a 30 ms cosine fade both ways (a longer
+ * ramp than a track switch masks the jump to the seek target smoothly). */
+void hw_audio_pipeline_seek(void)
+{
+    pipeline_hard_seam(FADE_SEEK_FRAMES);
 }
 
 /* Resample `in_n` MONO samples (decoder native rate) to the fixed I2S rate via

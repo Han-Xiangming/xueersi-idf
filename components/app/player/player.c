@@ -1501,10 +1501,10 @@ static bool seek_to_permille(uint32_t permille)
      * does not bleed into the new position. Hard (fade-out) flush on the
      * speaker route: a soft flush cut the old waveform mid-sample into the
      * re-arm silence, which stepped the speaker into its ~5 kHz ringing click
-     * (recorded on device as a sharp click on every seek). The hard flush
-     * ramps the old PCM out over 20 ms and the writer ramps the new-position
-     * PCM back in over 20 ms; BT flushes its PCM ring. */
-    hw_audio_pipeline_switch();
+     * (recorded on device as a sharp click on every seek). The seek seam
+     * ramps the old PCM out over 30 ms and the writer ramps the new-position
+     * PCM back in over 30 ms; BT flushes its PCM ring. */
+    hw_audio_pipeline_seek();
     hw_audio_set_player_active(true);
     ESP_LOGI(TAG, "seek %u/1000 -> byte %ld/%ld (%s, %u frames)",
              (unsigned)permille, target, fsz,

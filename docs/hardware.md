@@ -62,7 +62,7 @@ ESP32（WROVER-B，PSRAM 8MB）@ 240MHz
 - **ring + writer**：MP3 解码任务 DSP 后 `xRingbufferSend()` 推入 32KB PCM 环，独立 `i2s_wr` 任务（优先级 8 / Core 1）按 4KB 块拉取喂 `i2s_channel_write()`，软件 SpeexDSP 重采样到固定 44.1kHz，采样率变化不重建通道。
 - **DSP 链（喇叭路由，逐样本定点）**：800Hz 保护高通 → 主音量（~5ms 平滑）→ 响度低音架 → ReplayGain/主增益 → 400Hz 双频段 DRC → −2.5dBFS 硬顶棚 → `(L+R)/2` 单声道下混并复制到双 slot。蓝牙路由只加音量、保留完整立体声。
 - 音量：初始化预计算一张 0.1dB 步进 Q15 对数锥度表（**401 项**，0~-40dB，两路由共用；蓝牙路由现由本机完成全部衰减、sink 固定 127/127），喇叭与蓝牙各一独立百分比槽位，`hw_audio_set_volume()` 即时生效并平滑渐变。
-- **通道驻车与接缝**：暂停不关通道；蓝牙路由或整段停止（B 键 / 看门狗）时 writer 关通道省电。切歌/重播由 `i2s_seam_rearm()` 全量静默重写 48KB DMA 描述符环、disable/enable 后补 2KB prime（硬切换前 20ms 余弦淡出），避免上一首尾音或爆音；flush 用代际计数确认，上限 1200ms 并喂 WDT。所有通道操作收敛到单一 writer 任务内串行，无互斥锁。
+- **通道驻车与接缝**：暂停不关通道；蓝牙路由或整段停止（B 键 / 看门狗）时 writer 关通道省电。切歌/重播由 `i2s_seam_rearm()` 全量静默重写 48KB DMA 描述符环、disable/enable 后补 2KB prime（硬切换前 20ms 余弦淡出，曲内 seek 为 30ms 淡出/淡入），避免上一首尾音或爆音；flush 用代际计数确认，上限 1200ms 并喂 WDT。所有通道操作收敛到单一 writer 任务内串行，无互斥锁。
 - 路由互斥：蓝牙开启且已连接 → 仅走 BT（I2S 不喂数据，喇叭静音）；否则走喇叭；播放器经 `hw_audio_set_player_active()` 声明总线归属。
 - 详见 `docs/audio.md`。
 
