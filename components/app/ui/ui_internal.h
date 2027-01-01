@@ -201,7 +201,7 @@ void ui_volume_step(int dir);
  * NVS dirty-mark and the volume readout in one place. */
 void ui_volume_change(int dir);
 /* Format the ACTIVE route's volume as a discrete step counter: "24/40" on
- * speaker, "6/12" on BT. with_label prepends "音量 ". */
+ * both routes (40 x 1 dB steps). with_label prepends "音量 ". */
 void ui_format_volume(char *buf, size_t len, bool with_label);
 /* Unified backlight change used by the settings row and the ebook reader ↑↓:
  * one gamma-level step + settings-copy sync + debounced persist + toast. */

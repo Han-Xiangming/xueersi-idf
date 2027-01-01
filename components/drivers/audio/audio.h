@@ -59,26 +59,28 @@ void hw_audio_set_route_change_cb(audio_route_change_cb_t cb);
 /* Volume (0..100 %) of the ACTIVE route: while a Bluetooth sink is linked
  * and BT output is on, the BT volume is adjusted; otherwise the speaker
  * volume. The two routes keep independent settings (see the route-specific
- * accessors below) AND independent taper depths: the speaker route maps
- * 0..100 % onto 0..-40 dB (the amp's usable range), the BT route onto only
- * 0..-12 dB because the sink mirrors our level and attenuates again on its
- * side — a deep local taper there multiplied out and made the low end of the
- * knob silent. */
+ * accessors below) with the SAME 0..-40 dB dB-linear taper: on the BT route
+ * the whole taper runs locally and the sink is pinned at full AVRCP absolute
+ * volume (127/127), so the knob curve no longer depends on the sink's own
+ * AVRCP response (the old 12 dB trim + percent mirror put the low end of the
+ * knob in the sink's near-mute zone). */
 void hw_audio_set_volume(uint8_t volume_pct);
 uint8_t hw_audio_get_volume(void);
-/* Discrete volume steps on the ACTIVE route — one step per dB of taper depth
- * (speaker 40, BT 12). A UI can show "24/40" / "6/12": each key press moves
- * exactly one step on both routes instead of a percent that jumps 2.5 % on
- * speaker but ~8 % on BT for the same 1 dB audible change. */
+/* Per-route key step in dB: 1 dB on both routes. The shown step counter is
+ * derived from it, so one key press always moves exactly one step. */
+float hw_audio_get_volume_step_db(void);
+/* Discrete volume steps on the ACTIVE route — one step per key step
+ * (40 x 1 dB on both routes). A UI can show "24/40": each press moves exactly
+ * one step instead of a percent that jumps 2.5 % for the same 1 dB change. */
 uint8_t hw_audio_get_volume_steps(void);
 uint8_t hw_audio_get_volume_step(void);
 
 /* Step the ACTIVE route's volume by a fixed amount in dB (+ louder / - quieter),
  * resolved through the SAME perceptual taper as set_volume (linear dB over the
- * 0..100 % range, route-specific depth). Because the taper is dB-linear, a
- * fixed dB step is a constant audible change anywhere on the knob — the unified
- * step+curve model. Clamped to the route's ends; the percent view is rounded to
- * the nearest integer (on the 12 dB BT route a 1 dB step is ~8 % of the knob). */
+ * 0..100 % range, 40 dB depth). Because the taper is dB-linear, a fixed dB
+ * step is a constant audible change anywhere on the knob — the unified
+ * step+curve model. Clamped to the route's ends; the percent view is rounded
+ * to the nearest integer. */
 void hw_audio_volume_step_db(float step_db);
 
 /* Route-specific volumes (0..100 %), for NVS persistence / restore. */
@@ -87,19 +89,18 @@ uint8_t hw_audio_get_speaker_volume(void);
 void hw_audio_set_bt_volume(uint8_t volume_pct);
 uint8_t hw_audio_get_bt_volume(void);
 
-/* AVRCP absolute volume (0..127, full remote scale) with equal ~0.09 dB
- * steps over the BT route's 12 dB taper (see set_volume). Always writes the
- * BT route's slot (the remote is a Bluetooth peer); the live gain and the
- * percent view follow only while the BT route is active — on the speaker
- * route the value is stored for the next route switch and the speaker keeps
- * its own volume. */
+/* AVRCP absolute volume (0..127, full remote scale) with equal ~0.31 dB
+ * steps over the 40 dB taper (see set_volume). Always writes the BT route's
+ * slot (the remote is a Bluetooth peer); the live gain and the percent view
+ * follow only while the BT route is active — on the speaker route the value
+ * is stored for the next route switch and the speaker keeps its own volume. */
 void hw_audio_set_avrc_volume(uint8_t volume_0_127);
 
 /* Listener for Bluetooth-route volume changes (local buttons, NVS restore,
- * settings row). Lets the app mirror the value to a connected A2DP sink via
- * AVRCP absolute volume. NOT invoked for inbound AVRCP volume — the sink is
- * already at that value, echoing it back would be a pointless loop. Pass NULL
- * to disable. */
+ * settings row). Lets the app pin the connected A2DP sink at full absolute
+ * volume (127/127) so all attenuation happens in the local 40 dB taper. NOT
+ * invoked for inbound AVRCP volume — the remote already sent that value. Pass
+ * NULL to disable. */
 typedef void (*hw_audio_bt_volume_cb_t)(uint8_t volume_pct);
 void hw_audio_set_bt_volume_change_cb(hw_audio_bt_volume_cb_t cb);
 

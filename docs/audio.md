@@ -23,13 +23,13 @@ MP3 解码（helix） ──> hw_audio_write_pcm() → 按路由分发
 | ---- | ---- |
 | 百分比 0..100 | UI 层音量（`hw_audio_get/set_volume`），NVS 持久化 |
 | 每路由独立槽位 | 喇叭与蓝牙各一个（`hw_audio_set/get_speaker_volume`、`hw_audio_set/get_bt_volume`）；`hw_audio_get/set_volume` 操作**当前生效路由**的槽位，路由切换时 `hw_audio_set_route()` 切换生效槽位 |
-| dB 锥度 | `gain_dB(v) = (v/100 - 1) × depth(route)`，0dB@100%；dB 对百分比线性，故定 dB 步进 = 定百分比步进。**按路由双深度**：喇叭 0..-40dB（功放可用范围，每 5% = 2dB）；蓝牙 0..-12dB（sink 经 AVRCP 镜像同一百分比后会**再衰减一次**，深本地锥度相乘导致旋钮低端无声——25% 曾为 -30dB 本地 × sink 自身 ≈-25dB ≈ -55dB，现为 -9dB 本地） |
-| 按键步进 | UI 侧 **1dB/按**，经 `hw_audio_volume_step_db()` 在 dB 域步进后取整回百分比（往返按当前路由深度）；1dB 为人耳 JND，每按可闻且近静音可精细微调；蓝牙路由深度仅 12dB，1dB ≈ 旋钮 8%；按住加速见 `docs/ui.md` §4 |
-| 增益表 | 初始化时预计算两张 0.1dB Q15 线性增益表：喇叭 **401 项**（0..-40dB，`s_vol_tab`）+ 蓝牙 **121 项**（0..-12dB，`s_vol_tab_bt`），运行时零浮点；AVRCP 0..127 满刻度走蓝牙表，每步 ≈ 0.09dB（12/127） |
+| dB 锥度 | `gain_dB(v) = (v/100 - 1) × 40dB`，0dB@100%、0% 硬静音；dB 对百分比线性，故定 dB 步进 = 定百分比步进，每 1% = 0.4dB。**两路由同深度 0..-40dB**：蓝牙路由现由本机完成全部衰减，sink 固定在满绝对音量（127/127），低端不再叠加 sink 的 AVRCP 静音区（旧方案 12dB 本地 trim + 百分比线性镜像到 0..127，sink 按自身曲线解释 0..127，低于 10% 时镜像值 13/127→8/127 落入 sink 近静音区，每按一档掉 4~5dB） |
+| 按键步进 | UI 侧 **1dB/按**（两路由一致），经 `hw_audio_volume_step_db()` 在 dB 域步进后取整回百分比；1dB 为人耳 JND，每按可闻且近静音可精细微调，1 档 ≈ 旋钮 2.5%；按住加速见 `docs/ui.md` §4 |
+| 增益表 | 初始化时预计算一张 0.1dB Q15 线性增益表：**401 项**（0..-40dB，`s_vol_tab`，两路由共用），运行时零浮点；AVRCP 0..127 满刻度走该表，每步 ≈ 0.31dB（40/127） |
 | 平滑 | 一阶 **~5ms** 时间常数（`VOL_SMOOTH_A_Q15`）线性渐变到目标，避免音量突变爆音（点击）；路由切换/换曲时增益快照直达 |
 
 - **路由切换**（喇叭⇄蓝牙）：由调用方通过 `hw_audio_set_route()` 完成，内部切到新路由的音量槽位并更新 `s_volume`，再 `audio_dsp_reset()` 清空滤波历史，`s_vol_gain_sm` 快照直达（不淡入），写入侧平滑掩盖切换瞬间。
-- **AVRCP 绝对音量**（0..127）：`hw_audio_set_avrc_volume()` 按 0..127 满刻度查蓝牙路由 0.1dB 表（每步 ≈ 0.09dB，满量程 12dB），写蓝牙槽位并更新百分比视图（映射 `((v×100)+63)/127`）。
+- **AVRCP 绝对音量**（0..127）：`hw_audio_set_avrc_volume()` 按 0..127 满刻度查共用 0.1dB 表（每步 ≈ 0.31dB，满量程 40dB），写蓝牙槽位并更新百分比视图（映射 `((v×100)+63)/127`）。出站方向不再镜像本机百分比，而是把 sink 固定在 127/127（见 `docs/bluetooth.md` §5）。
 
 ## 3. DSP 链（喇叭路由，逐样本）
 
@@ -82,7 +82,8 @@ MP3 解码（helix） ──> hw_audio_write_pcm() → 按路由分发
 components/drivers/audio/audio.c
   hw_audio_init()                        I2S 初始化 + 音量表 + DSP 系数 + 启动 DMA writer 任务（通道常驻）
   hw_audio_set/get_volume(pct)           当前生效路由的音量 0..100
-  hw_audio_get_volume_steps()/step()     当前路由档位总数 / 当前档位（喇叭 40 / BT 12，UI 显示 N/40）
+  hw_audio_get_volume_steps()/step()     当前路由档位总数 / 当前档位（两路由均 40 档，UI 显示 N/40）
+  hw_audio_get_volume_step_db()          当前路由每档 dB（两路由均 1.0，UI 按键步进用）
   hw_audio_set/get_speaker_volume(pct)   喇叭路由音量槽位（NVS 恢复用）
   hw_audio_set/get_bt_volume(pct)        蓝牙路由音量槽位
   hw_audio_set_bt_volume_change_cb(cb)   本机 BT 音量变化 → AVRCP CT 推送 sink（不入站回声）

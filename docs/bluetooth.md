@@ -75,8 +75,8 @@ bluetooth_audio_set_avrc_volume_cb(cb);     /* 入站绝对音量 0..127 → 蓝
 bluetooth_audio_set_avrc_sync_vol_cb(cb);   /* 本机音量快照 → 出站镜像 */
 ```
 
-- **入站（TG）**：音量映射 0..127 → `hw_audio_set_avrc_volume()` 按满刻度查蓝牙路由 0.1dB 表（每步 ≈ 0.09dB，满量程 12dB），写蓝牙槽位并更新百分比视图；扬声器路由下只存槽位、不劫持输出也不回显。
-- **出站（CT）**：`bluetooth_audio_set_sink_volume(pct)` 把本机蓝牙音量按 `pct×127/100` 四舍五入后通过 `esp_avrc_ct_send_set_absolute_volume_cmd()` 推给 sink，带 200ms 节流；A2DP CONNECTED 只快照待推音量，等 AVRC CT 建链后延迟 500ms 再推，3s 内 CT 未出现则兜底丢弃，避免过早推送被引擎忽略；RSP 回读差异过大时告警。sink 不支持绝对音量时只告警并以本机增益为准。`main.c` 注册 `*_set_avrc_sync_vol_cb()` + `hw_audio_set_bt_volume_change_cb()` 完成双向镜像，入站音量不再回传，避免环路。本地按键步进同为 1dB（见 `docs/audio.md` §2）。
+- **入站（TG）**：音量映射 0..127 → `hw_audio_set_avrc_volume()` 按满刻度查共用 0.1dB 表（每步 ≈ 0.31dB，满量程 40dB），写蓝牙槽位并更新百分比视图；扬声器路由下只存槽位、不劫持输出也不回显。
+- **出站（CT）**：蓝牙路由由本机 40dB 锥度完成全部衰减，sink 固定满绝对音量：`main.c` 的 `hw_audio_set_bt_volume_change_cb()` 回调与连接快照都推 `bluetooth_audio_set_sink_volume(100)`（→ 127/127），本机按键不再把百分比镜像成低 AVRCP 值（旧方案会出现 sink 近静音区跳变与 <5% 无声）。`bluetooth_audio_set_sink_volume(pct)` 把 pct 按 `pct×127/100` 四舍五入后经 `esp_avrc_ct_send_set_absolute_volume_cmd()` 推送，带 200ms 节流与去重；A2DP CONNECTED 只快照待推音量，等 AVRC CT 建链后延迟 500ms 再推，3s 内 CT 未出现则兜底丢弃，避免过早推送被引擎忽略；RSP 回读差异过大时告警。sink 不支持绝对音量时只告警并以本机增益为准。入站音量不回传，避免环路。本地按键步进 1dB（见 `docs/audio.md` §2）。
 - TG 初始化后必须调用 `esp_avrc_tg_set_psth_cmd_filter()` 声明支持的媒体键（PLAY/PAUSE/STOP/FORWARD/BACKWARD/FAST_FORWARD/REWIND）。Bluedroid 默认对所有 passthrough 回复 `NOT IMPLEMENTED`，不设置过滤器时 `ESP_AVRC_TG_PASSTHROUGH_CMD_EVT` 根本不会到达应用回调，表现为遥控器按键完全无反应。
 - main.c 回调：PLAY 仅当**已暂停**时恢复；PAUSE 仅当**播放中**时暂停；STOP 停止；NEXT/PREV 投递到队列，由 LVGL 任务调用 `player_next()/player_prev()` 切歌（空闲时忽略），避免在 BT 任务里直接改播放器索引状态。
 

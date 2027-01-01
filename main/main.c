@@ -216,19 +216,24 @@ static void xiaomiao_avrc_volume(uint8_t volume_0_127)
     hw_audio_set_avrc_volume(volume_0_127);
 }
 
-/* Local volume change on the Bluetooth route: mirror it to the connected
- * sink so the remote's own level tracks the device (AVRCP absolute volume,
- * Controller role). No-op when no sink is linked. */
+/* Local volume change on the Bluetooth route: the BT route runs the whole
+ * 40 dB taper locally, so the sink is pinned at full absolute volume
+ * (100% -> 127/127) instead of mirroring the knob percent. A mirrored low
+ * percentage landed in the sink's near-mute zone (percent -> 0..127 is
+ * linear, the sink's response is not), making the bottom of the knob jump
+ * between 4-5 dB steps and go silent under ~5 %. Pushing a constant is
+ * deduplicated by the Bluetooth layer (one push per link). */
 static void xiaomiao_bt_volume_changed(uint8_t volume_pct)
 {
-    bluetooth_audio_set_sink_volume(volume_pct);
+    (void)volume_pct;
+    bluetooth_audio_set_sink_volume(100);
 }
 
-/* Current Bluetooth-route volume, pushed once when the AVRCP CT channel comes
- * up so the sink starts at the device's level instead of its own last one. */
+/* Sink volume pushed once when the AVRCP CT channel comes up: pin it at
+ * 127/127 so the local taper is the only attenuation on the link. */
 static uint8_t xiaomiao_bt_volume_snapshot(void)
 {
-    return hw_audio_get_bt_volume();
+    return 100;
 }
 
 /* SD hotplug teardown, run on the LVGL task from hw_sd_poll() just before
