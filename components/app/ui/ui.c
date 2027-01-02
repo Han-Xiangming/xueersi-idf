@@ -50,7 +50,7 @@
 #define UI_ACTION_MSG_MS            850
 
 static const char *const s_page_names[UI_PAGE_COUNT] = {
-    "Music Player",
+    "音乐",
     "蓝牙",
     "设置",
     "电子书",
@@ -1269,6 +1269,62 @@ static void ui_adjust_lr(int dir)
     }
 }
 
+/* Long-press B = jump straight home from any page. B auto-repeats while held
+ * (LVGL keypad), so the first KEY event runs the normal short-press action and
+ * arms a polling timer; repeats of the same physical hold are swallowed.
+ * Holding B past UI_B_HOME_HOLD_MS shows the launcher directly instead of
+ * stepping back one screen at a time. */
+#define UI_B_HOME_HOLD_MS   600
+#define UI_B_HOLD_POLL_MS   10
+static uint32_t    s_b_down_ms;
+static bool        s_b_hold_active;
+static bool        s_b_home_fired;
+static lv_timer_t *s_b_hold_timer;
+
+static void ui_b_hold_timer_cb(lv_timer_t *t)
+{
+    if (!s_b_hold_active) {
+        lv_timer_pause(t);
+        return;
+    }
+    if (!hw_button_is_held(LV_KEY_ESC)) {
+        s_b_hold_active = false;
+        s_b_home_fired = false;
+        lv_timer_pause(t);
+        return;
+    }
+    if (!s_b_home_fired && lv_tick_elaps(s_b_down_ms) >= UI_B_HOME_HOLD_MS) {
+        s_b_home_fired = true;
+        if (!ui_nav_in_menu()) {
+            /* Reader may still be the current page (e.g. a jump overlay was
+             * just cancelled by the initial press): save progress before
+             * leaving it. */
+            if (ui_nav_current() == UI_PAGE_EBOOK_READ) {
+                ebook_progress_flush();
+            }
+            ui_show_menu();
+            ui_mark_dirty();
+            ui_refresh();
+        }
+    }
+}
+
+static void ui_b_hold_start(void)
+{
+    s_b_hold_active = true;
+    s_b_home_fired = false;
+    s_b_down_ms = lv_tick_get();
+    if (s_b_hold_timer == NULL) {
+        s_b_hold_timer = lv_timer_create(ui_b_hold_timer_cb,
+                                         UI_B_HOLD_POLL_MS, NULL);
+    }
+    else {
+        lv_timer_set_period(s_b_hold_timer, UI_B_HOLD_POLL_MS);
+        lv_timer_reset(s_b_hold_timer);
+        lv_timer_resume(s_b_hold_timer);
+    }
+}
+
 static void ui_key_event_cb(lv_event_t *e)
 {
     if (lv_event_get_code(e) != LV_EVENT_KEY) {
@@ -1317,6 +1373,16 @@ static void ui_key_event_cb(lv_event_t *e)
 
     /* Any key press counts as user activity: re-arm the idle timer. */
     hw_lcd_activity();
+
+    /* Long-press B: the first press runs the normal short-press action below;
+     * the keypad auto-repeat events of the same hold are swallowed, while the
+     * polling timer arms the jump home once B has been held long enough. */
+    if (key == LV_KEY_ESC) {
+        if (s_b_hold_active) {
+            return;   /* repeat of a held B: short action already ran */
+        }
+        ui_b_hold_start();
+    }
 
     /* The playback panel is modal: while it is open it owns all keys. */
     if (ui_player_panel_key(key)) {

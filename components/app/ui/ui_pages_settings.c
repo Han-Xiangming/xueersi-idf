@@ -107,20 +107,21 @@ typedef struct {
     void (*on_lr)(int dir);             /* LEFT/RIGHT adjust (dir: -1/+1) */
     void (*on_enter)(void);             /* A press (NULL = not actionable) */
     settings_group_t group;             /* which group page it lives under */
+    bool confirm;                       /* A asks for a second press first */
 } setting_entry_t;
 
 static const setting_entry_t s_settings_table[SETTING_COUNT] = {
-    [SETTING_NONE]        = { NULL, NULL, NULL, NULL, SET_GRP_AUDIO },   /* sentinel, never shown */
-    [SETTING_VOLUME]      = {UI_STR_SET_VOL,    ui_set_vol_text,   ui_set_vol_lr,   NULL,              SET_GRP_AUDIO},
-    [SETTING_MASTER_GAIN] = {UI_STR_SET_GAIN,  ui_set_gain_text,  ui_set_gain_lr,  NULL,              SET_GRP_AUDIO},
-    [SETTING_BACKLIGHT]   = {UI_STR_SET_BACKLIGHT,    ui_set_bl_text,    ui_set_bl_lr,    NULL,              SET_GRP_DISPLAY},
-    [SETTING_STANDBY]     = {UI_STR_SET_STANDBY,    ui_set_sleep_text, ui_set_sleep_lr, NULL,              SET_GRP_DISPLAY},
-    [SETTING_RESCAN]      = {UI_STR_SET_RESCAN, ui_set_rescan_text, NULL,       ui_set_rescan_enter, SET_GRP_SYSTEM},
-    [SETTING_RESET]       = {UI_STR_SET_RESET, ui_set_reset_text, NULL,             ui_set_reset_enter, SET_GRP_SYSTEM},
-    [SETTING_CLEAR_PROG]  = {UI_STR_SET_CLEAR_PROG, ui_set_clear_text, NULL,        ui_set_clear_enter, SET_GRP_SYSTEM},
-    [SETTING_AUTOPAUSE_ROUTE] = {UI_STR_SET_AUTOPAUSE, ui_set_autopause_text, ui_set_autopause_lr, NULL, SET_GRP_AUDIO},
-    [SETTING_REPEAT]          = {UI_STR_SET_REPEAT,    ui_set_repeat_text,    ui_set_repeat_lr,    NULL, SET_GRP_AUDIO},
-    [SETTING_BT_BITPOOL]       = {UI_STR_SET_BT_BITPOOL, ui_set_bt_bitpool_text, ui_set_bt_bitpool_lr, NULL, SET_GRP_AUDIO},
+    [SETTING_NONE]        = { NULL, NULL, NULL, NULL, SET_GRP_AUDIO, false },   /* sentinel, never shown */
+    [SETTING_VOLUME]      = {UI_STR_SET_VOL,    ui_set_vol_text,   ui_set_vol_lr,   NULL,              SET_GRP_AUDIO, false},
+    [SETTING_MASTER_GAIN] = {UI_STR_SET_GAIN,  ui_set_gain_text,  ui_set_gain_lr,  NULL,              SET_GRP_AUDIO, false},
+    [SETTING_BACKLIGHT]   = {UI_STR_SET_BACKLIGHT,    ui_set_bl_text,    ui_set_bl_lr,    NULL,              SET_GRP_DISPLAY, false},
+    [SETTING_STANDBY]     = {UI_STR_SET_STANDBY,    ui_set_sleep_text, ui_set_sleep_lr, NULL,              SET_GRP_DISPLAY, false},
+    [SETTING_RESCAN]      = {UI_STR_SET_RESCAN, ui_set_rescan_text, NULL,       ui_set_rescan_enter, SET_GRP_SYSTEM, false},
+    [SETTING_RESET]       = {UI_STR_SET_RESET, ui_set_reset_text, NULL,             ui_set_reset_enter, SET_GRP_SYSTEM, true},
+    [SETTING_CLEAR_PROG]  = {UI_STR_SET_CLEAR_PROG, ui_set_clear_text, NULL,        ui_set_clear_enter, SET_GRP_SYSTEM, true},
+    [SETTING_AUTOPAUSE_ROUTE] = {UI_STR_SET_AUTOPAUSE, ui_set_autopause_text, ui_set_autopause_lr, NULL, SET_GRP_AUDIO, false},
+    [SETTING_REPEAT]          = {UI_STR_SET_REPEAT,    ui_set_repeat_text,    ui_set_repeat_lr,    NULL, SET_GRP_AUDIO, false},
+    [SETTING_BT_BITPOOL]       = {UI_STR_SET_BT_BITPOOL, ui_set_bt_bitpool_text, ui_set_bt_bitpool_lr, NULL, SET_GRP_AUDIO, false},
 };
 
 /* Backlight brightness (0..100 %), driven via PWM on PIN_NUM_LCD_BL.
@@ -167,6 +168,60 @@ static bt_bitpool_preset_t s_bt_bitpool_preset = BT_BITPOOL_STABLE;
  * (-1 forces a repaint right after the page is rebuilt). */
 static int s_setting_sel = 0;
 static int s_paint_set_sel = -1;
+
+/* Destructive settings actions (恢复出厂设置 / 清除阅读进度) need a second A
+ * press: the first press arms the row (value column turns warning-coloured
+ * "再按确认"), the second executes. B, moving the selection, adjusting a
+ * value, leaving the page or UI_CONFIRM_MS of inactivity cancels. A one-shot
+ * LVGL timer clears the armed state on timeout so the warning never lingers. */
+#define UI_CONFIRM_MS   3000
+static int          s_confirm_item = SETTING_NONE;
+static uint32_t     s_confirm_until_ms;
+static lv_timer_t  *s_confirm_timer = NULL;
+
+static void settings_confirm_clear(void)
+{
+    if (s_confirm_item == SETTING_NONE) {
+        return;
+    }
+    s_confirm_item = SETTING_NONE;
+    if (s_confirm_timer != NULL) {
+        lv_timer_pause(s_confirm_timer);
+    }
+}
+
+static bool settings_confirm_armed(setting_item_t item)
+{
+    if (s_confirm_item == SETTING_NONE || s_confirm_item != item) {
+        return false;
+    }
+    if ((int32_t)(s_confirm_until_ms - lv_tick_get()) <= 0) {
+        settings_confirm_clear();
+        return false;
+    }
+    return true;
+}
+
+static void settings_confirm_timeout_cb(lv_timer_t *t)
+{
+    lv_timer_pause(t);
+    s_confirm_item = SETTING_NONE;
+    ui_mark_dirty();
+}
+
+static void settings_confirm_arm(setting_item_t item)
+{
+    if (s_confirm_timer == NULL) {
+        s_confirm_timer = lv_timer_create(settings_confirm_timeout_cb,
+                                          UI_CONFIRM_MS, NULL);
+        lv_timer_pause(s_confirm_timer);   /* only runs while armed */
+    }
+    lv_timer_set_period(s_confirm_timer, UI_CONFIRM_MS);
+    lv_timer_reset(s_confirm_timer);
+    lv_timer_resume(s_confirm_timer);
+    s_confirm_item = item;
+    s_confirm_until_ms = lv_tick_get() + UI_CONFIRM_MS;
+}
 
 /* Two-level view: the group list, or the items inside the selected group. The
  * same 8 row widgets are reused; only their contents differ per level. */
@@ -485,14 +540,18 @@ void ui_refresh_settings(void)
             else {
                 lv_obj_set_style_bg_opa(s_ui.set_row[i], LV_OPA_TRANSP, 0);
             }
+            const bool armed = settings_confirm_armed(items[i]);
             ui_theme_text_set(s_ui.set_cursor[i], sel ? ">" : " ");
             ui_theme_set_color(s_ui.set_cursor[i], UI_COLOR_ACCENT);
             ui_theme_set_color(s_ui.set_text[i],
                                sel ? UI_COLOR_ACCENT : UI_COLOR_TEXT_DIM);
             ui_theme_set_color(s_ui.set_value[i],
-                               sel ? UI_COLOR_ACCENT : UI_COLOR_TEXT_DIM);
+                               armed ? UI_COLOR_WARN
+                                     : (sel ? UI_COLOR_ACCENT : UI_COLOR_TEXT_DIM));
             ui_theme_text_set(s_ui.set_text[i], e->label);
-            ui_theme_text_set(s_ui.set_value[i], e->value_fn ? e->value_fn() : "");
+            ui_theme_text_set(s_ui.set_value[i],
+                              armed ? UI_STR_CONFIRM
+                                    : (e->value_fn ? e->value_fn() : ""));
         }
         else {
             ui_theme_text_set(s_ui.set_cursor[i], " ");
@@ -502,13 +561,19 @@ void ui_refresh_settings(void)
         }
     }
     s_paint_set_sel = s_setting_sel;
-    ui_set_hint("A:确定  ←→调  B:返回");
+    if (s_confirm_item != SETTING_NONE && settings_confirm_armed(s_confirm_item)) {
+        ui_set_hint(UI_STR_HINT_CONFIRM);
+    }
+    else {
+        ui_set_hint("A:确定  ←→调  B:返回");
+    }
 }
 
 void ui_settings_action(void)
 {
     if (s_set_view == SET_VIEW_GROUPS) {
         /* Drill into the selected group. */
+        settings_confirm_clear();
         s_set_group = s_setting_sel;
         s_set_view = SET_VIEW_ITEMS;
         s_setting_sel = 0;
@@ -518,19 +583,31 @@ void ui_settings_action(void)
         return;
     }
     /* ITEMS view: dispatch to the selected item's on_enter (action items like
-     * 重建列表 / 恢复出厂). Inert / empty (SETTING_NONE) slots do nothing. */
+     * 重建列表 / 恢复出厂). Inert / empty (SETTING_NONE) slots do nothing.
+     * Destructive items (e->confirm) arm on the first A press and only run on
+     * the second within UI_CONFIRM_MS. */
     const setting_item_t item = s_group_items[s_set_group][s_setting_sel];
     if (item == SETTING_NONE) {
         return;
     }
     const setting_entry_t *e = &s_settings_table[item];
     if (e->on_enter) {
+        if (e->confirm && !settings_confirm_armed(item)) {
+            settings_confirm_arm(item);
+            ui_mark_dirty();
+            ui_refresh();
+            return;
+        }
+        settings_confirm_clear();
         e->on_enter();
     }
 }
 
 void ui_settings_adjust(int step)
 {
+    if (step != 0) {
+        settings_confirm_clear();
+    }
     const int n = (s_set_view == SET_VIEW_GROUPS)
                     ? SET_GRP_COUNT
                     : s_group_cnt[s_set_group];
@@ -546,6 +623,9 @@ void ui_settings_lr(int dir)
     if (item == SETTING_NONE) {
         return;
     }
+    if (dir != 0) {
+        settings_confirm_clear();
+    }
     const setting_entry_t *e = &s_settings_table[item];
     if (e->on_lr) {
         e->on_lr(dir);          /* callback owns dirty-marking + value push */
@@ -554,10 +634,18 @@ void ui_settings_lr(int dir)
 }
 
 /* B on the items view steps back to the group list; on the group list it lets
- * the caller pop the navigation stack. Returns true when handled internally. */
+ * the caller pop the navigation stack. Returns true when handled internally.
+ * While a destructive item is armed, the first B only cancels the arm and
+ * stays on the items view. */
 bool ui_settings_esc(void)
 {
     if (s_set_view == SET_VIEW_ITEMS) {
+        if (s_confirm_item != SETTING_NONE) {
+            settings_confirm_clear();
+            ui_mark_dirty();
+            ui_refresh();
+            return true;
+        }
         s_set_view = SET_VIEW_GROUPS;
         s_setting_sel = s_set_group;
         s_paint_set_sel = -1;
@@ -570,6 +658,7 @@ bool ui_settings_esc(void)
 
 void ui_settings_reset_paint(void)
 {
+    settings_confirm_clear();
     s_paint_set_sel = -1;
     s_set_view = SET_VIEW_GROUPS;
     s_set_group = 0;
@@ -682,6 +771,7 @@ static void ui_set_rescan_enter(void)
 
 static void ui_set_reset_enter(void)
 {
+    settings_confirm_clear();
     /* nvs_flash_erase() is the longest cache-off operation in the firmware:
      * while the decode task streams PSRAM-backed PCM, disabling the flash
      * cache can wedge both cores / SDSPI (the playback freeze failure mode).
@@ -710,6 +800,7 @@ static const char *ui_set_clear_text(void)
 
 static void ui_set_clear_enter(void)
 {
+    settings_confirm_clear();
     /* Wipe all saved reading positions (v2 + legacy v1) so books that were
      * resuming to the wrong place start fresh at page 1. */
     ebook_progress_clear_all();
@@ -794,6 +885,7 @@ static void ui_set_bt_bitpool_lr(int dir)
 
 void ui_build_settings(lv_obj_t *page)
 {
+    settings_confirm_clear();
     s_setting_sel = 0;
     s_set_view = SET_VIEW_GROUPS;
     s_set_group = 0;

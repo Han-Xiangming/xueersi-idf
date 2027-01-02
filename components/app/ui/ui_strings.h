@@ -29,6 +29,9 @@
 #define UI_STR_CLEAR_A    "按A清除"
 #define UI_STR_CLEARED    "已清除进度"
 #define UI_STR_SET_REPEAT "循环模式"   /* settings row: 列表/单曲/随机 */
+/* Destructive settings actions: first A arms the row, second A executes. */
+#define UI_STR_CONFIRM      "再按确认"
+#define UI_STR_HINT_CONFIRM "再按A确认  B:取消"
 
 /* --- Player panel controls --- */
 #define UI_STR_PREV        "上一曲"
